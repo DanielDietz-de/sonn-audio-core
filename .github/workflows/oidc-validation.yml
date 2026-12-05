@@ -13,7 +13,7 @@ jobs:
       - name: Checkout exact core candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: f0aee18b683a6be11442504221dc9b50597ed7da
+          ref: 73ca5eebccae44485956ec7a19579c21fde67a6a
           path: core
           persist-credentials: false
       - name: Checkout exact admin UI candidate
@@ -31,7 +31,7 @@ jobs:
         run: npm install -g npm@11.8.0
       - name: Verify source revisions
         run: |
-          test "$(git -C core rev-parse HEAD)" = f0aee18b683a6be11442504221dc9b50597ed7da
+          test "$(git -C core rev-parse HEAD)" = 73ca5eebccae44485956ec7a19579c21fde67a6a
           test "$(git -C core/data/module_code/adminui rev-parse HEAD)" = fb0bb73353181ef2ad83df80b13c2476a51171f6
       - name: Install core dependencies
         working-directory: core
