@@ -115,14 +115,6 @@ export function windowSizeFor(sampleRate: number): number {
 }
 const DB_FLOOR = ANALYSIS_DB_FLOOR;
 const U16_MAX = ANALYSIS_FULL_SCALE;
-/**
- * Per-bin fall time, so bars settle between attacks instead of flickering.
- *
- * Expressed as a half-life in wall-clock time rather than a factor per emitted frame:
- * the emit rate is the client's choice (`rate_max`), and a per-frame factor made the
- * bars hang three times as long at 10 fps as at 30 fps for the same music.
- */
-const SPECTRUM_HALFLIFE_MS = 45;
 // Pitch search range (Hz) → autocorrelation lag bounds. Covers bass to soprano.
 const PITCH_F_MIN = 80;
 const PITCH_F_MAX = 1000;
@@ -130,11 +122,25 @@ const PITCH_F_MAX = 1000;
 const PITCH_RMS_GATE = 0.005;
 // Minimum normalized autocorrelation peak to accept a pitch.
 const PITCH_MIN_CONFIDENCE = 0.5;
-// Onset detector: fire when broadband energy exceeds its running mean by this
-// factor, no more often than the gap below.
-const PEAK_THRESHOLD = 1.6;
+/*
+ * The onset detector, in the numbers roles/visualizer/v1.md gives (1.0.0-rc2): every 20 ms, the
+ * unweighted energy of the last 40 ms against its average over the 300 ms before; a `peak` when that
+ * rises 2 dB, at most one per 80 ms, its strength 1 at a ratio of 1.6 growing linearly to 255 at 7.6.
+ */
+const PEAK_HOP_MS = 20;
+const PEAK_ENERGY_HOPS = 2;
+const PEAK_BASELINE_HOPS = 15;
+const PEAK_RISE_RATIO = 10 ** (2 / 10);
 const PEAK_MIN_GAP_US = 80_000;
-const PEAK_EMA = 0.9;
+const PEAK_STRENGTH_LOW_RATIO = 1.6;
+const PEAK_STRENGTH_HIGH_RATIO = 7.6;
+/** Below the display floor (-60 dB) there is nothing to flash for. */
+const PEAK_ENERGY_FLOOR = 1e-6;
+/**
+ * How far back a timestamp may fall behind the last one sent and still be taken as out of order
+ * rather than a new timeline (a seek, a new stream), which may start earlier.
+ */
+const MAX_REORDER_US = 1_000_000;
 
 /**
  * How many points a scope trace and a goniometer figure carry.
@@ -395,12 +401,35 @@ function decimatePeaks(samples: Float64Array, count: number): Int8Array {
   return points;
 }
 
+/** Map a level in dB to a u16 over the [-60,0] dB window, clamped at both ends. */
+function dbToU16(db: number): number {
+  if (!Number.isFinite(db)) return db > 0 ? U16_MAX : 0;
+  const norm = Math.max(0, Math.min(1, (db - DB_FLOOR) / -DB_FLOOR));
+  return Math.round(norm * U16_MAX);
+}
+
 /** Map a linear amplitude in [0,1] to a u16 over a [-60,0] dB window. */
 function ampToU16(amp: number): number {
   if (amp <= 0) return 0;
-  const db = 20 * Math.log10(amp);
-  const norm = Math.max(0, Math.min(1, (db - DB_FLOOR) / -DB_FLOOR));
-  return Math.round(norm * U16_MAX);
+  return dbToU16(20 * Math.log10(amp));
+}
+
+/**
+ * The A-weighting of IEC 61672-1 at `freq`, as a gain on power (so the squared magnitude response),
+ * including the standard's +2.00 dB that puts 1 kHz at 0 dB.
+ */
+function aWeightingPowerGain(freq: number): number {
+  const f2 = freq * freq;
+  const ra =
+    (12194 ** 2 * f2 * f2) /
+    ((f2 + 20.6 ** 2) * Math.sqrt((f2 + 107.7 ** 2) * (f2 + 737.9 ** 2)) * (f2 + 12194 ** 2));
+  return ra * ra * 10 ** (2.0 / 10);
+}
+
+/** Map a mean square (1 = a full-scale square wave) to a u16 over a [-60,0] dB window. */
+function powerToU16(power: number): number {
+  if (power <= 0) return 0;
+  return dbToU16(10 * Math.log10(power));
 }
 
 /** Convert a frequency to a MIDI note in 8.8 fixed-point (clamped to u16). */
@@ -503,19 +532,34 @@ export class AudioMeter {
   private readonly emitIntervalUs: number;
   private lastEmitTs: number | null = null;
   private readonly hann: Float64Array;
+  /** The sum of the squared window, which scales an FFT's power back to a mean square. */
+  private readonly hannPower: number;
   /**
-   * Per-display-bin FFT plan: the inclusive FFT-bin range the band covers, or an
-   * empty range (hi < lo) plus a fractional bin to read by interpolation. See the
-   * constructor for why both cases exist.
+   * Each channel's samples, kept for the readings that average the channels' power spectra
+   * (spectrum, f_peak). The mid mix would cancel what the channels carry in opposite phase.
    */
-  private readonly dispLoK: Int32Array | null;
-  private readonly dispHiK: Int32Array | null;
-  private readonly dispCenterK: Float64Array | null;
-  private readonly spectrumState: Float64Array | null;
-  private lastSpectrumTs: number | null = null;
+  private readonly ringCh: Float32Array[] | null;
+  /**
+   * Per-display-bin plan: the FFT bins each display bin overlaps and the share of each bin's power
+   * it takes, flattened. Display bin `i` reads entries `planStart[i]` up to `planStart[i + 1]`.
+   */
+  private readonly planStart: Int32Array | null;
+  private readonly planK: Int32Array | null;
+  private readonly planWeight: Float64Array | null;
+  /** A-weighting per FFT bin, as a power gain, for f_peak. */
+  private readonly aWeight: Float64Array | null;
   // Onset-detector state.
-  private emaEnergy = 0;
+  private readonly peakHopFrames: number;
+  private peakHopAcc = 0;
+  private peakHopAccFrames = 0;
+  /** Mean power of the latest 20 ms hops, oldest first: the baseline's, then the energy's. */
+  private peakHops: number[] = [];
   private lastPeakTs: number | null = null;
+  /** Peaks found but not yet sent: they wait for the periodic frames that come before them. */
+  private pendingPeaks: Array<[strength: number, timestampUs: number]> = [];
+  /** Whether anything is emitted per window; when not, a peak goes out as soon as it is found. */
+  private readonly periodic: boolean;
+  private lastStampUs: number | null = null;
   // Pitch autocorrelation lag bounds.
   private readonly pitchMinLag: number;
   private readonly pitchMaxLag: number;
@@ -529,6 +573,15 @@ export class AudioMeter {
    */
   private readonly kShelf: Biquad[] | null;
   private readonly kHighPass: Biquad[] | null;
+  /** Whether the R128 meter was asked for; the K-weighting also runs for the visualizer loudness. */
+  private readonly wantEbu: boolean;
+  /**
+   * Per-frame K-weighted power, averaged over the channels, for the visualizer loudness. Its length
+   * is that reading's own window: about 40 ms, or one frame interval when `rate_max` is lower.
+   */
+  private readonly ringK: Float64Array | null;
+  private ringKPos = 0;
+  private ringKFilled = 0;
   private readonly ebuSubBlockFrames: number;
   private ebuAcc = 0;
   private ebuAccFrames = 0;
@@ -568,69 +621,101 @@ export class AudioMeter {
     this.tpKernel = options.emitTruePeak === true && !!options.onTruePeak ? truePeakKernel() : null;
 
     const wantEbu = options.emitEbu === true && !!options.onEbu;
+    const wantLoudness = options.emitLoudness && !!options.onLoudness;
+    this.wantEbu = wantEbu;
     const channels = Math.max(1, options.channels);
-    this.kShelf = wantEbu
+    const wantK = wantEbu || wantLoudness;
+    this.kShelf = wantK
       ? Array.from({ length: channels }, () => shelfBiquad(options.sampleRate))
       : null;
-    this.kHighPass = wantEbu
+    this.kHighPass = wantK
       ? Array.from({ length: channels }, () => highPassBiquad(options.sampleRate))
+      : null;
+    this.ringK = wantLoudness
+      ? new Float64Array(Math.max(window, Math.ceil(options.sampleRate / Math.max(1, options.rateMax))))
       : null;
     this.ebuSubBlockFrames = Math.max(1, Math.round((options.sampleRate * EBU_SUBBLOCK_MS) / 1000));
     this.dcAlpha = 1 / Math.max(1, options.sampleRate * DC_AVERAGE_SEC);
     this.hann = new Float64Array(window);
+    let hannPower = 0;
     for (let i = 0; i < window; i += 1) {
       this.hann[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (window - 1));
+      hannPower += this.hann[i]! * this.hann[i]!;
     }
+    this.hannPower = hannPower;
+    const wantChannelSpectra =
+      (!!options.spectrum && options.spectrum.n_disp_bins > 0 && !!options.onSpectrum) ||
+      (options.emitFpeak && !!options.onFpeak);
+    this.ringCh = wantChannelSpectra
+      ? Array.from({ length: channels }, () => new Float32Array(window))
+      : null;
 
     /*
-     * Bin plan, computed per *display* bin rather than per FFT bin.
-     *
-     * The obvious direction — walk the usable FFT bins and drop each into the display bin
-     * its frequency falls in — silently loses bars. A log scale packs its bins closest
-     * together at the bottom: 48 bins over 40 Hz–16 kHz makes the first one 5.3 Hz wide,
-     * where the FFT resolves ~21 Hz. Several low display bins therefore
-     * contain no FFT bin at all, and a map built in that direction leaves them at zero
-     * forever — measured as 5 of 48 bars that could never light up, in exactly the octaves
-     * where music has the most energy.
-     *
-     * So each display bin states what it needs instead: the FFT bins inside its band when
-     * it is wider than the resolution (take the loudest — a band an octave wide at 16 kHz
-     * spans 77 bins, and averaging them would make a treble tone read ~19 dB quieter than
-     * the same tone in the bass), or, when the band is narrower than a single FFT bin, the
-     * magnitude *at* its centre frequency, interpolated between the two bins around it.
+     * The display bins (roles/visualizer/v1.md, 1.0.0-rc2). Edge `i` is where the scale puts
+     * `f_min + i/n` of the way to `f_max` (a log scale's `f_min` below 1 Hz counting as 1 Hz), taken
+     * as the client asked even where it lies past Nyquist: such a bin simply reads 0. Every FFT bin
+     * spans half the bin spacing either side of its frequency, clipped to 0..Nyquist, and its power
+     * is shared between the display bins it overlaps in proportion to the overlap in Hz. So a band
+     * narrower than the FFT's resolution still gets its share, and one wider sums all of its bins.
      */
     const spectrum = options.spectrum;
-    if (spectrum && spectrum.n_disp_bins > 0) {
+    const fMin = spectrum ? (spectrum.scale === 'log' ? Math.max(1, spectrum.f_min) : spectrum.f_min) : 0;
+    if (spectrum && spectrum.n_disp_bins > 0 && options.onSpectrum && spectrum.f_max > fMin) {
       const nyquist = options.sampleRate / 2;
-      const fMin = Math.max(1, Math.min(spectrum.f_min, nyquist - 1));
-      const fMax = Math.max(fMin + 1, Math.min(spectrum.f_max, nyquist));
       const hzPerBin = options.sampleRate / window;
       const maxK = window / 2;
       const n = spectrum.n_disp_bins;
       const scaleLo = hzToScale(spectrum.scale, fMin);
-      const scaleHi = hzToScale(spectrum.scale, fMax);
-      const at = (fraction: number): number =>
-        scaleToHz(spectrum.scale, scaleLo + (scaleHi - scaleLo) * fraction);
-      this.dispLoK = new Int32Array(n);
-      this.dispHiK = new Int32Array(n);
-      this.dispCenterK = new Float64Array(n);
+      const scaleHi = hzToScale(spectrum.scale, spectrum.f_max);
+      const edge = (i: number): number => scaleToHz(spectrum.scale, scaleLo + ((scaleHi - scaleLo) * i) / n);
+      const starts: number[] = [];
+      const ks: number[] = [];
+      const weights: number[] = [];
       for (let i = 0; i < n; i += 1) {
-        // First FFT bin at or above the lower edge, last one strictly below the upper edge:
-        // adjacent bands neither overlap nor skip a bin.
-        const lo = Math.max(1, Math.ceil(at(i / n) / hzPerBin));
-        const hi = Math.min(maxK, Math.ceil(at((i + 1) / n) / hzPerBin) - 1);
-        this.dispLoK[i] = lo;
-        this.dispHiK[i] = hi;
-        // Clamped so the interpolation always has a k+1 to reach for.
-        this.dispCenterK[i] = Math.max(1, Math.min(maxK - 1, at((i + 0.5) / n) / hzPerBin));
+        starts.push(ks.length);
+        const lo = edge(i);
+        const hi = Math.min(edge(i + 1), nyquist);
+        for (let k = Math.max(0, Math.floor(lo / hzPerBin - 0.5)); k <= maxK && (k - 0.5) * hzPerBin < hi; k += 1) {
+          const binLo = Math.max(0, (k - 0.5) * hzPerBin);
+          const binHi = Math.min(nyquist, (k + 0.5) * hzPerBin);
+          const overlap = Math.min(hi, binHi) - Math.max(lo, binLo);
+          if (overlap > 0 && binHi > binLo) {
+            ks.push(k);
+            weights.push(overlap / (binHi - binLo));
+          }
+        }
       }
-      this.spectrumState = new Float64Array(n);
+      starts.push(ks.length);
+      this.planStart = Int32Array.from(starts);
+      this.planK = Int32Array.from(ks);
+      this.planWeight = Float64Array.from(weights);
     } else {
-      this.dispLoK = null;
-      this.dispHiK = null;
-      this.dispCenterK = null;
-      this.spectrumState = null;
+      this.planStart = null;
+      this.planK = null;
+      this.planWeight = null;
     }
+
+    if (options.emitFpeak && options.onFpeak) {
+      const hzPerBin = options.sampleRate / window;
+      this.aWeight = new Float64Array(window / 2 + 1);
+      for (let k = 0; k <= window / 2; k += 1) this.aWeight[k] = aWeightingPowerGain(k * hzPerBin);
+    } else {
+      this.aWeight = null;
+    }
+
+    this.peakHopFrames = Math.max(1, Math.round((options.sampleRate * PEAK_HOP_MS) / 1000));
+    this.periodic = [
+      options.emitLoudness && options.onLoudness,
+      this.planStart && options.onSpectrum,
+      options.emitFpeak && options.onFpeak,
+      options.emitPitch && options.onPitch,
+      options.emitStereo && options.onStereo,
+      options.emitCorrelation && options.onCorrelation,
+      options.emitTruePeak && options.onTruePeak,
+      options.emitEbu && options.onEbu,
+      options.emitScope && options.onScope,
+      options.emitGonio && options.onGonio,
+    ].some(Boolean);
 
     this.pitchMinLag = Math.max(1, Math.floor(options.sampleRate / PITCH_F_MAX));
     this.pitchMaxLag = Math.min(window - 1, Math.ceil(options.sampleRate / PITCH_F_MIN));
@@ -664,6 +749,8 @@ export class AudioMeter {
   push(pcm: Buffer, frameTsUs: number): void {
     const usable = pcm.length - (pcm.length % this.frameBytes);
     const ch = Math.max(1, this.opts.channels);
+    const wantPeak = this.opts.emitPeak && !!this.opts.onPeak;
+    const usPerFrame = 1_000_000 / this.opts.sampleRate;
     for (let off = 0; off < usable; off += this.frameBytes) {
       let sum = 0;
       let sumSq = 0;
@@ -673,10 +760,13 @@ export class AudioMeter {
       let v1 = 0;
       /* One weighted mean square across the channels, for the loudness meter's current sub-block. */
       let kSum = 0;
+      /* The K-weighted squares summed plainly, for the visualizer loudness's channel average. */
+      let kPow = 0;
       for (let c = 0; c < ch; c += 1) {
         const v = this.readChannel(pcm, off + c * this.bytesPerSample);
         sum += v;
         sumSq += v * v;
+        if (this.ringCh) this.ringCh[c]![this.ringPos] = v;
         if (c === 0) {
           sq0 = v * v;
           v0 = v;
@@ -693,6 +783,7 @@ export class AudioMeter {
           if (shelf && highPass) {
             const weighted = biquad(highPass, biquad(shelf, v));
             kSum += channelWeight(c) * weighted * weighted;
+            kPow += weighted * weighted;
           }
         }
       }
@@ -709,13 +800,29 @@ export class AudioMeter {
         this.ringL[this.ringPos] = v0;
         this.ringR[this.ringPos] = ch > 1 ? v1 : v0;
       }
-      if (this.kShelf) {
+      if (this.ringK) {
+        this.ringK[this.ringKPos] = kPow / ch;
+        this.ringKPos = (this.ringKPos + 1) % this.ringK.length;
+        if (this.ringKFilled < this.ringK.length) this.ringKFilled += 1;
+      }
+      if (this.wantEbu) {
         this.ebuAcc += kSum;
         this.ebuAccFrames += 1;
         if (this.ebuAccFrames >= this.ebuSubBlockFrames) {
           this.fileSubBlock(this.ebuAcc / this.ebuAccFrames);
           this.ebuAcc = 0;
           this.ebuAccFrames = 0;
+        }
+      }
+      if (wantPeak) {
+        this.peakHopAcc += sumSq / ch;
+        this.peakHopAccFrames += 1;
+        if (this.peakHopAccFrames >= this.peakHopFrames) {
+          // This hop ends after this frame; the 40 ms it closes is centred one hop earlier.
+          const endUs = frameTsUs + (off / this.frameBytes + 1) * usPerFrame;
+          this.checkOnset(this.peakHopAcc / this.peakHopAccFrames, Math.round(endUs - PEAK_HOP_MS * 1000));
+          this.peakHopAcc = 0;
+          this.peakHopAccFrames = 0;
         }
       }
       this.ringPos = (this.ringPos + 1) % this.windowSize;
@@ -725,11 +832,61 @@ export class AudioMeter {
     if (this.ringFilled < this.windowSize) return;
     if (this.lastEmitTs !== null && frameTsUs - this.lastEmitTs < this.emitIntervalUs) return;
     this.lastEmitTs = frameTsUs;
-    this.emit(frameTsUs);
+    this.emit(frameTsUs + (usable / this.frameBytes) * usPerFrame);
   }
 
-  private emit(timestampUs: number): void {
+  /**
+   * A timestamp in the order visualizer@v1 needs: never earlier than the last one sent, unless it is
+   * so much earlier that the timeline itself started over.
+   */
+  private stamp(timestampUs: number): number {
+    const last = this.lastStampUs;
+    const at = last !== null && timestampUs < last && last - timestampUs < MAX_REORDER_US ? last : timestampUs;
+    this.lastStampUs = at;
+    return at;
+  }
+
+  /**
+   * visualizer@v1 loudness (roles/visualizer/v1.md, 1.0.0-rc2): the K-weighting and the -0.691 dB
+   * offset of BS.1770 and nothing else of it, no gating, over the channels' average power. 0 dB is
+   * a full-scale square wave, so a full-scale 1 kHz sine reads about -3 dB.
+   */
+  private emitLoudness(timestampUs: number): void {
+    const ring = this.ringK!;
+    let kSum = 0;
+    for (let i = 0; i < this.ringKFilled; i += 1) kSum += ring[i]!;
+    const z = this.ringKFilled > 0 ? kSum / this.ringKFilled : 0;
+    this.opts.onLoudness!(z > 0 ? dbToU16(LUFS_OFFSET + 10 * Math.log10(z)) : 0, timestampUs);
+  }
+
+  /** Send the peaks found up to `untilUs`, in order. */
+  private flushPeaks(untilUs: number): void {
+    while (this.pendingPeaks.length && this.pendingPeaks[0]![1] <= untilUs) {
+      const [strength, at] = this.pendingPeaks.shift()!;
+      this.opts.onPeak!(strength, this.stamp(at));
+    }
+  }
+
+  /**
+   * One frame of every periodic reading, for the window that ends at `windowEndUs`.
+   *
+   * roles/visualizer/v1.md: a value computed over a window of audio describes the middle of that
+   * window, and frames go out in timestamp order. So each reading carries its window's middle (the
+   * loudness's own window may be longer, so its middle earlier), and the peaks found since the last
+   * frame are merged in by time: those before the loudness, the loudness, those before the middle,
+   * the rest. A peak later than that waits for the next frame.
+   */
+  private emit(windowEndUs: number): void {
     const o = this.opts;
+    const usPerFrame = 1_000_000 / o.sampleRate;
+    const loudnessUs = this.ringK ? Math.round(windowEndUs - (this.ringKFilled * usPerFrame) / 2) : Infinity;
+    const middleUs = Math.round(windowEndUs - (this.windowSize * usPerFrame) / 2);
+    this.flushPeaks(Math.min(loudnessUs, middleUs));
+    if (this.ringK && o.onLoudness) {
+      this.emitLoudness(this.stamp(loudnessUs));
+    }
+    this.flushPeaks(middleUs);
+    const timestampUs = this.stamp(middleUs);
     // Copy the ring into chronological order; sum the channel powers over the same window.
     const window = this.windowSize;
     const win = new Float64Array(window);
@@ -765,9 +922,7 @@ export class AudioMeter {
     }
     const rms = Math.sqrt(powSum / window);
 
-    if (o.emitLoudness && o.onLoudness) {
-      o.onLoudness(ampToU16(rms), timestampUs);
-    }
+
 
     if (this.ringPowL && o.onStereo) {
       o.onStereo(
@@ -775,10 +930,6 @@ export class AudioMeter {
         ampToU16(Math.sqrt(powSumR / window)),
         timestampUs,
       );
-    }
-
-    if (o.emitPeak && o.onPeak) {
-      this.detectPeak(powSum, timestampUs);
     }
 
     /*
@@ -804,7 +955,7 @@ export class AudioMeter {
       );
     }
 
-    if (this.kShelf && o.onEbu) {
+    if (this.wantEbu && o.onEbu) {
       o.onEbu(this.ebuReading(timestampUs), timestampUs);
     }
 
@@ -831,22 +982,54 @@ export class AudioMeter {
       o.onGonio(points, timestampUs);
     }
 
-    const wantSpectrum = !!(this.spectrumState && o.onSpectrum && o.spectrum);
+    const wantSpectrum = !!(this.planStart && o.onSpectrum);
     const wantFpeak = !!(o.emitFpeak && o.onFpeak);
     const wantPitch = !!(o.emitPitch && o.onPitch);
-    if (!wantSpectrum && !wantFpeak && !wantPitch) {
+
+    // Spectrum and f_peak read the channels' average power spectrum, computed once for both.
+    const power = (wantSpectrum || wantFpeak) && this.ringCh ? this.channelPowerSpectrum() : null;
+    if (wantSpectrum && power) this.emitSpectrum(power, timestampUs);
+    if (wantFpeak && power) this.emitFpeak(power, timestampUs);
+
+    if (!wantPitch) {
       return;
     }
-
-    // One windowed FFT shared by spectrum, f_peak and pitch.
+    // Pitch follows the mid mix's waveform: its windowed FFT.
     const re = new Float64Array(window);
     const im = new Float64Array(window);
     for (let i = 0; i < window; i += 1) re[i] = win[i]! * this.hann[i]!;
     fft(re, im);
+    this.emitPitch(re, im, rms, timestampUs);
+  }
 
-    if (wantSpectrum) this.emitSpectrum(re, im, timestampUs);
-    if (wantFpeak) this.emitFpeak(re, im, timestampUs);
-    if (wantPitch) this.emitPitch(re, im, rms, timestampUs);
+  /**
+   * The power in each FFT bin (0 to N/2), as a mean square, averaged over the channels.
+   *
+   * visualizer@v1 has a server average the channels' power rather than their samples, which a mix
+   * in opposite phase would cancel. Each channel's Hann-windowed FFT is scaled so that the bins
+   * sum to the window's mean square (one-sided: every bin but DC and Nyquist counts twice), so a
+   * full-scale sine's bins add up to 0.5, -3 dB, like the loudness.
+   */
+  private channelPowerSpectrum(): Float64Array {
+    const window = this.windowSize;
+    const half = window / 2;
+    const channels = this.ringCh!;
+    const power = new Float64Array(half + 1);
+    const re = new Float64Array(window);
+    const im = new Float64Array(window);
+    for (const ring of channels) {
+      for (let i = 0; i < window; i += 1) {
+        re[i] = ring[(this.ringPos + i) % window]! * this.hann[i]!;
+        im[i] = 0;
+      }
+      fft(re, im);
+      for (let k = 0; k <= half; k += 1) power[k]! += re[k]! * re[k]! + im[k]! * im[k]!;
+    }
+    const scale = 1 / (channels.length * window * this.hannPower);
+    for (let k = 0; k <= half; k += 1) {
+      power[k] = power[k]! * scale * (k === 0 || k === half ? 1 : 2);
+    }
+    return power;
   }
 
   /**
@@ -987,86 +1170,87 @@ export class AudioMeter {
     this.dc = 0;
   }
 
-  private emitSpectrum(re: Float64Array, im: Float64Array, timestampUs: number): void {
-    const n = this.opts.spectrum!.n_disp_bins;
-    const state = this.spectrumState!;
-    const loK = this.dispLoK!;
-    const hiK = this.dispHiK!;
-    const centerK = this.dispCenterK!;
-    // Full-scale normalization: a unit sine through a Hann window peaks near N/4.
-    const norm = this.windowSize / 4;
-    // Wall-clock decay, so the fall time does not follow the client's frame rate. A
-    // timestamp that did not advance (or jumped backwards on a seek) starts clean.
-    const elapsedMs =
-      this.lastSpectrumTs === null ? Infinity : (timestampUs - this.lastSpectrumTs) / 1000;
-    this.lastSpectrumTs = timestampUs;
-    const decay = elapsedMs > 0 ? 2 ** (-elapsedMs / SPECTRUM_HALFLIFE_MS) : 0;
-
+  /**
+   * One spectrum frame: each display bin sums the power of its share of the FFT bins, and nothing
+   * carries over from earlier windows. visualizer@v1 leaves smoothing to the client.
+   */
+  private emitSpectrum(power: Float64Array, timestampUs: number): void {
+    const starts = this.planStart!;
+    const ks = this.planK!;
+    const weights = this.planWeight!;
+    const n = starts.length - 1;
     const out = new Uint16Array(n);
     for (let i = 0; i < n; i += 1) {
-      const lo = loK[i]!;
-      const hi = hiK[i]!;
-      let mag: number;
-      if (hi >= lo) {
-        let peakPower = 0;
-        for (let k = lo; k <= hi; k += 1) {
-          const power = re[k]! * re[k]! + im[k]! * im[k]!;
-          if (power > peakPower) peakPower = power;
-        }
-        mag = Math.sqrt(peakPower) / norm;
-      } else {
-        // Band narrower than one FFT bin: read the magnitude at its centre frequency.
-        const kf = centerK[i]!;
-        const k0 = Math.floor(kf);
-        const t = kf - k0;
-        const m0 = Math.hypot(re[k0]!, im[k0]!);
-        const m1 = Math.hypot(re[k0 + 1]!, im[k0 + 1]!);
-        mag = (m0 + (m1 - m0) * t) / norm;
-      }
-      const value = Math.max(mag, state[i]! * decay);
-      state[i] = value;
-      out[i] = ampToU16(value);
+      let sum = 0;
+      for (let j = starts[i]!; j < starts[i + 1]!; j += 1) sum += power[ks[j]!]! * weights[j]!;
+      out[i] = powerToU16(sum);
     }
     this.opts.onSpectrum!(out, timestampUs);
   }
 
-  /** Dominant FFT bin with parabolic sub-bin interpolation. */
-  private emitFpeak(re: Float64Array, im: Float64Array, timestampUs: number): void {
+  /**
+   * The dominant FFT bin after A-weighting (roles/visualizer/v1.md), with parabolic sub-bin
+   * interpolation of its frequency. Its amplitude is the A-weighted power of that bin and its two
+   * neighbours, which is where a Hann window puts a tone. Nothing above the -60 dB floor is no peak:
+   * frequency and amplitude both 0.
+   */
+  private emitFpeak(power: Float64Array, timestampUs: number): void {
+    const weight = this.aWeight!;
     const half = this.windowSize / 2;
-    let bestK = 1;
-    let bestMag = -1;
+    const weighted = (k: number): number => (k >= 0 && k <= half ? power[k]! * weight[k]! : 0);
+    let bestK = 0;
+    let best = 0;
     for (let k = 1; k < half; k += 1) {
-      const mag = re[k]! * re[k]! + im[k]! * im[k]!;
-      if (mag > bestMag) {
-        bestMag = mag;
+      const value = weighted(k);
+      if (value > best) {
+        best = value;
         bestK = k;
       }
     }
-    const a = Math.hypot(re[bestK - 1]!, im[bestK - 1]!);
-    const b = Math.hypot(re[bestK]!, im[bestK]!);
-    const c = Math.hypot(re[bestK + 1] ?? 0, im[bestK + 1] ?? 0);
+    const amp = bestK > 0 ? powerToU16(weighted(bestK - 1) + best + weighted(bestK + 1)) : 0;
+    if (amp === 0) {
+      this.opts.onFpeak!(0, 0, timestampUs);
+      return;
+    }
+    const a = Math.sqrt(weighted(bestK - 1));
+    const b = Math.sqrt(best);
+    const c = Math.sqrt(weighted(bestK + 1));
     const denom = a - 2 * b + c;
     const delta = denom !== 0 ? (0.5 * (a - c)) / denom : 0;
     const freq = ((bestK + delta) * this.opts.sampleRate) / this.windowSize;
-    const amp = ampToU16(b / (this.windowSize / 4));
-    this.opts.onFpeak!(Math.round(freq), amp, timestampUs);
+    this.opts.onFpeak!(Math.max(1, Math.min(U16_MAX, Math.round(freq))), amp, timestampUs);
   }
 
-  /** Energy-onset detector against a running mean. */
-  private detectPeak(energy: number, timestampUs: number): void {
-    if (this.emaEnergy <= 0) {
-      this.emaEnergy = energy;
-      return;
+  /**
+   * File one 20 ms hop and check for an onset at its end: the energy of the last 40 ms against the
+   * average of the 300 ms before it. See the PEAK_ constants for the numbers.
+   */
+  private checkOnset(hopPower: number, timestampUs: number): void {
+    const hops = this.peakHops;
+    hops.push(hopPower);
+    if (hops.length > PEAK_BASELINE_HOPS + PEAK_ENERGY_HOPS) hops.shift();
+    if (hops.length < PEAK_BASELINE_HOPS + PEAK_ENERGY_HOPS) return;
+    let baseline = 0;
+    for (let i = 0; i < PEAK_BASELINE_HOPS; i += 1) baseline += hops[i]!;
+    baseline /= PEAK_BASELINE_HOPS;
+    let energy = 0;
+    for (let i = PEAK_BASELINE_HOPS; i < hops.length; i += 1) energy += hops[i]!;
+    energy /= PEAK_ENERGY_HOPS;
+    if (energy < PEAK_ENERGY_FLOOR) return;
+    const ratio = baseline > 0 ? energy / baseline : Infinity;
+    if (ratio < PEAK_RISE_RATIO) return;
+    // A timeline that went back (a seek, a new stream) starts the gap over rather than blocking it.
+    const since = this.lastPeakTs === null ? Infinity : timestampUs - this.lastPeakTs;
+    if (since >= 0 && since < PEAK_MIN_GAP_US) return;
+    this.lastPeakTs = timestampUs;
+    const span = PEAK_STRENGTH_HIGH_RATIO - PEAK_STRENGTH_LOW_RATIO;
+    const strength = 1 + ((Math.min(ratio, PEAK_STRENGTH_HIGH_RATIO) - PEAK_STRENGTH_LOW_RATIO) * 254) / span;
+    const value = Math.max(1, Math.min(255, Math.round(strength)));
+    if (this.periodic) {
+      this.pendingPeaks.push([value, timestampUs]);
+    } else {
+      this.opts.onPeak!(value, this.stamp(timestampUs));
     }
-    const ratio = energy / this.emaEnergy;
-    const recentEnough =
-      this.lastPeakTs === null || timestampUs - this.lastPeakTs >= PEAK_MIN_GAP_US;
-    if (ratio >= PEAK_THRESHOLD && recentEnough) {
-      this.lastPeakTs = timestampUs;
-      const strength = Math.max(0, Math.min(255, Math.round((ratio - 1) * 96)));
-      this.opts.onPeak!(strength, timestampUs);
-    }
-    this.emaEnergy = this.emaEnergy * PEAK_EMA + energy * (1 - PEAK_EMA);
   }
 
   /**

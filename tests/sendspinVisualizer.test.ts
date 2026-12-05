@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  PlaybackStateType,
   PlayerCommand,
   Roles,
   sendspinCore,
@@ -22,22 +23,24 @@ const CORE_METHODS = [
   'endPlaybackStreams',
   'sendStreamClear',
   'sendPcmFrameToClient',
+  'setClientPlaybackState',
+  'setPlaybackActive',
 ] as const;
 
 const LIGHT_SUPPORT = { types: ['loudness'], rate_max: 30 };
 
 /**
  * Stub the Sendspin core: only the clients in `visualizers` declare visualizer@v1, and every call
- * is recorded as `[method, clientId]`.
+ * is recorded as `[method, clientId, firstArgument]`.
  */
-function stubCore(visualizers: string[]): { calls: Array<[string, unknown]>; restore: () => void } {
-  const calls: Array<[string, unknown]> = [];
+function stubCore(visualizers: string[]): { calls: Array<[string, unknown, unknown?]>; restore: () => void } {
+  const calls: Array<[string, unknown, unknown?]> = [];
   const core = sendspinCore as unknown as Record<string, unknown>;
   const saved = new Map<string, unknown>();
   for (const name of CORE_METHODS) {
     saved.set(name, Object.getOwnPropertyDescriptor(core, name) ? core[name] : undefined);
-    core[name] = (clientId: unknown) => {
-      calls.push([name, clientId]);
+    core[name] = (clientId: unknown, argument?: unknown) => {
+      calls.push([name, clientId, argument]);
       if (name === 'getVisualizerSupport') {
         return visualizers.includes(clientId as string) ? LIGHT_SUPPORT : null;
       }
@@ -121,6 +124,7 @@ function build(): Harness {
         getClientId: () => clientId,
         getRoles: () => roles,
         getLastGoodbyeReason: () => null,
+        getPlayerSupportedCommands: () => ['volume', 'mute', 'set_output_delay'],
         sendServerCommand: (command: unknown) => commands.push([clientId, command]),
       } as unknown as SendspinSession;
       sessions.set(clientId, session);
@@ -138,7 +142,7 @@ function build(): Harness {
   };
 }
 
-const loudnessTargets = (calls: Array<[string, unknown]>): unknown[] =>
+const loudnessTargets = (calls: Array<[string, unknown, unknown?]>): unknown[] =>
   calls.filter(([name]) => name === 'sendVisualizerLoudness').map(([, clientId]) => clientId);
 
 test('a satellite that declares visualizer@v1 is sent frames when the speaker declares none', () => {
@@ -255,9 +259,35 @@ test('a satellite that declared player@v1 still gets the stream, volume and its 
     (output.setVolume as (level: number) => void)(40);
 
     assert.ok(core.calls.some(([name, id]) => name === 'sendStreamStart' && id === 'sauna-licht'));
-    const sent = commands.filter(([id]) => id === 'sauna-licht').map(([, command]) => command);
-    assert.ok(sent.includes(PlayerCommand.SET_STATIC_DELAY));
-    assert.ok(sent.includes(PlayerCommand.VOLUME));
+    const sent = () => commands.filter(([id]) => id === 'sauna-licht').map(([, command]) => command);
+    assert.ok(sent().includes(PlayerCommand.VOLUME));
+    // rc2 (#375): a connect keeps the delay the device reports; only the operator's change goes out.
+    assert.ok(!sent().includes(PlayerCommand.SET_STATIC_DELAY));
+    (output.setSatelliteLatencyMs as (clientId: string, ms: number) => boolean)('sauna-licht', 120);
+    assert.ok(sent().includes(PlayerCommand.SET_STATIC_DELAY));
+    output.teardown();
+  } finally {
+    core.restore();
+  }
+});
+
+test('sendspin rc2: a satellite hears the zone\'s playback state, so its visualizer frames are kept', () => {
+  const core = stubCore(['sauna-licht']);
+  try {
+    const { output, connect } = build();
+    playPcm(output);
+    const states = () =>
+      core.calls
+        .filter(([name, id]) => name === 'setClientPlaybackState' && id === 'sauna-licht')
+        .map(([, , state]) => state);
+
+    connect('sauna-licht');
+    assert.deepEqual(states(), [PlaybackStateType.PLAYING], 'told on connect');
+    const first = (method: string) => core.calls.findIndex(([name, id]) => name === method && id === 'sauna-licht');
+    assert.ok(first('setClientPlaybackState') < first('sendVisualizerStreamStartV1'), 'before its frames start');
+
+    (output.pushPlaybackState as (state: string) => void)('stopped');
+    assert.deepEqual(states(), [PlaybackStateType.PLAYING, PlaybackStateType.STOPPED]);
     output.teardown();
   } finally {
     core.restore();

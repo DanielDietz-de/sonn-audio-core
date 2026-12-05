@@ -463,7 +463,7 @@ export class SendspinOutput implements ZoneOutput {
             ? zoneState.volume
             : this.lastKnownVolume;
         this.setVolume(initialZoneVolume);
-        this.sendStaticDelay();
+        this.primary.sendPendingDelay();
         this.sendControllerState();
         this.sendCurrentSnapshot();
         if (this.playbackState === 'playing') {
@@ -590,10 +590,9 @@ export class SendspinOutput implements ZoneOutput {
         hooks.onIdentified(existing);
       });
     }
-    // Push the static-delay to any already-connected session right away. onIdentified
-    // only fires on a fresh handshake, so without this the value would only land after
-    // the client reconnects.
-    this.sendStaticDelay();
+    // A delay the operator changed (this output was rebuilt with it) goes to an
+    // already-connected session right away: onIdentified only fires on a fresh handshake.
+    this.primary.sendPendingDelay();
     this.unwatchResolvedClient = this.ports.sendspinConnector.onClientResolved(this.clientId, (resolvedClientId) => {
       this.resolvedClientId = resolvedClientId;
       if (resolvedClientId === this.clientId || this.resolvedHooksStop) {
@@ -612,6 +611,7 @@ export class SendspinOutput implements ZoneOutput {
         currentStreamFormat: () => this.currentStreamStartParams(),
         futureFrames: () => this.getFutureFrames(),
         currentVolume: () => this.lastKnownVolume,
+        announceGroup: () => this.announceGroupTo(sender),
         joined: () => this.startVisualizerFor(sender),
         visualizerChanged: () => this.restartVisualizerIfRunning(sender),
         left: () => this.stopVisualizerFor(sender),
@@ -858,8 +858,7 @@ export class SendspinOutput implements ZoneOutput {
     if (next === this.configuredLatencyMs) {
       return;
     }
-    this.configuredLatencyMs = next;
-    this.sendStaticDelay();
+    this.primary.setLatencyMs(next);
   }
 
   /**
@@ -874,15 +873,6 @@ export class SendspinOutput implements ZoneOutput {
     }
     satellite.setLatencyMs(normalizeSendspinLatencyMs(ms));
     return true;
-  }
-
-  /**
-   * Push the configured client-side static delay to the connected client. Not gated by
-   * ownership — the static delay is benign per-client config that should reflect the
-   * latest configured value regardless of which zone currently "owns" the client.
-   */
-  private sendStaticDelay(): void {
-    this.primary.sendStaticDelay();
   }
 
   /** Push a volume change down to the client (used by zone manager). */
@@ -2450,11 +2440,39 @@ export class SendspinOutput implements ZoneOutput {
           ? PlaybackStateType.PAUSED
           : PlaybackStateType.STOPPED;
     sendspinCore.setClientPlaybackState(this.activeClientId(), mappedState, groupId, groupName);
+    this.forEachConnectedSatellite((satellite) =>
+      sendspinCore.setClientPlaybackState(satellite.activeClientId(), mappedState, groupId, groupName),
+    );
     this.ports.sendspinGroup.broadcastPlaybackState(this.zoneId, mappedState, groupId, groupName);
     if (mappedState === PlaybackStateType.STOPPED) {
       this.dropPlaybackActivity();
     }
     this.lastSentPlaybackState = state;
+  }
+
+  /**
+   * Give a satellite that just connected the zone's group and playback state.
+   *
+   * Satellites take part in the zone's group like the primary does, and an rc2 client only
+   * accepts visualizer frames while its group is playing (roles/visualizer/v1.md), so one that
+   * never heard `group/update` would drop them all. A zone that does not own its client says
+   * nothing, as for the primary.
+   */
+  private announceGroupTo(satellite: SendspinClientSender): void {
+    if (!this.isOwner()) {
+      return;
+    }
+    const { groupId, groupName } = this.getGroupInfo();
+    sendspinCore.setClientPlaybackState(
+      satellite.activeClientId(),
+      this.playbackState === 'playing'
+        ? PlaybackStateType.PLAYING
+        : this.playbackState === 'paused'
+          ? PlaybackStateType.PAUSED
+          : PlaybackStateType.STOPPED,
+      groupId,
+      groupName,
+    );
   }
 
   /**

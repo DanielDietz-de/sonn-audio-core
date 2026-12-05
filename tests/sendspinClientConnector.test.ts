@@ -6,6 +6,7 @@ import { test } from './testHarness';
 import {
   describeDrop,
   describePairingRequired,
+  isLoopbackOrUnspecified,
   SendspinClientConnector,
 } from '../src/adapters/outputs/sendspin/sendspinClientConnector';
 import { logBuffer } from '../src/shared/logging/logBuffer';
@@ -20,6 +21,10 @@ async function setup(): Promise<{
   /** Resolves with the next socket the connector opens to the client. */
   nextDial(): Promise<WebSocket>;
   dials(): number;
+  /** Announce the client over mDNS again, as a fresh response would. */
+  announce(): void;
+  /** Withdraw the client's mDNS service, as its goodbye would. */
+  withdraw(): void;
   close(): Promise<void>;
 }> {
   const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
@@ -37,9 +42,19 @@ async function setup(): Promise<{
   const savedHandle = core.handleConnection;
   core.handleConnection = () => {};
 
+  // Announced by host: a loopback *address* is one the connector does not dial (connection.md).
+  const record = { name: 'sauna-licht', host: '127.0.0.1', port, txt: {} };
+  let announce = (): void => {};
+  let withdraw = (): void => {};
   const mdns = {
-    browse: (_options: unknown, onService: (service: unknown) => void) => {
-      onService({ name: 'sauna-licht', addresses: ['127.0.0.1'], port, txt: {} });
+    browse: (
+      _options: unknown,
+      onService: (service: unknown) => void,
+      onRemoved?: (service: unknown) => void,
+    ) => {
+      announce = () => onService({ ...record });
+      withdraw = () => onRemoved?.({ ...record });
+      announce();
       return { stop: () => {} };
     },
     publish: () => ({ stop: () => {} }),
@@ -58,6 +73,8 @@ async function setup(): Promise<{
         });
       }),
     dials: () => count,
+    announce: () => announce(),
+    withdraw: () => withdraw(),
     close: async () => {
       core.handleConnection = savedHandle;
       for (const client of server.clients) client.terminate();
@@ -111,6 +128,61 @@ test('a client that said a terminal goodbye is not dialled again', async () => {
   }
 });
 
+test('sendspin rc2: after a no-redial goodbye an mDNS announcement does not dial; playback does', async () => {
+  const env = await setup();
+  try {
+    const first = env.nextDial();
+    const unwatch = env.connector.watchClient('sauna-licht');
+    const socket = await first;
+    env.connector.markInboundConnected('sauna-licht');
+    await settle();
+
+    socket.terminate();
+    await settle();
+    env.connector.markInboundDisconnected('sauna-licht', 'another_server');
+    // The client updates its record, or comes back after a reboot: still no auto-reconnect.
+    env.withdraw();
+    env.announce();
+    await settle(300);
+    assert.equal(env.dials(), 1);
+
+    const second = env.nextDial();
+    env.connector.requestPlaybackPriority('sauna-licht');
+    await second;
+    assert.equal(env.dials(), 2);
+    unwatch();
+  } finally {
+    await env.close();
+  }
+});
+
+test('sendspin rc2: a client that withdrew its mDNS service is not redialled until announced again', async () => {
+  const env = await setup();
+  try {
+    const first = env.nextDial();
+    const unwatch = env.connector.watchClient('sauna-licht');
+    const socket = await first;
+    env.connector.markInboundConnected('sauna-licht');
+    await settle();
+
+    // Powering off: the service goes first, then the session.
+    env.withdraw();
+    socket.terminate();
+    await settle();
+    env.connector.markInboundDisconnected('sauna-licht', null);
+    await settle(300);
+    assert.equal(env.dials(), 1);
+
+    const second = env.nextDial();
+    env.announce();
+    await second;
+    assert.equal(env.dials(), 2);
+    unwatch();
+  } finally {
+    await env.close();
+  }
+});
+
 test('a client whose hello the session refuses is redialled with the reason in the log (#423)', async () => {
   const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
   await new Promise<void>((resolve) => server.once('listening', () => resolve()));
@@ -123,7 +195,7 @@ test('a client whose hello the session refuses is redialled with the reason in t
   const unsubscribe = logBuffer.subscribe((entry) => lines.push(entry.line));
   const mdns = {
     browse: (_options: unknown, onService: (service: unknown) => void) => {
-      onService({ name: 'sauna-audio', addresses: ['127.0.0.1'], port, txt: {} });
+      onService({ name: 'sauna-audio', host: '127.0.0.1', port, txt: {} });
       return { stop: () => {} };
     },
     publish: () => ({ stop: () => {} }),
@@ -133,10 +205,12 @@ test('a client whose hello the session refuses is redialled with the reason in t
   const unwatch = connector.watchClient('sauna-audio');
   try {
     const deadline = Date.now() + 2_000;
-    while (Date.now() < deadline && !lines.some((line) => line.includes('Sendspin connection dropped'))) {
+    // Only this client's lines: an earlier test's socket may still be closing.
+    const ours = (line: string): boolean => line.includes('clientId=sauna-audio');
+    while (Date.now() < deadline && !lines.some((line) => ours(line) && line.includes('Sendspin connection dropped'))) {
       await settle(25);
     }
-    const drop = lines.find((line) => line.includes('Sendspin connection dropped; redialing'));
+    const drop = lines.find((line) => ours(line) && line.includes('Sendspin connection dropped; redialing'));
     assert.ok(drop, `no drop line among:\n${lines.join('\n')}`);
     assert.match(drop, /protocol version/);
     assert.match(drop, /1\.0\.0-rc1/);
@@ -214,4 +288,70 @@ test('a drop reads well for an rc1 client: its goodbye, a refused init, an idle 
     '',
   );
   assert.match(idle, /^client closed it \(code 1000\) \(the session was held idle: .*unpaired access/);
+});
+
+test('sendspin rc2: an announcement with only a loopback address, or a path that is not path-absolute, is not dialled', async () => {
+  const server = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  let dials = 0;
+  server.on('connection', () => (dials += 1));
+  const announcements = [
+    { name: 'sauna-licht', addresses: ['127.0.0.1', '::1'], port, txt: {} },
+    { name: 'sauna-licht', host: '127.0.0.1', port, txt: { path: 'sendspin' } },
+    { name: 'sauna-licht', host: '127.0.0.1', port, txt: { path: '//evil/sendspin' } },
+  ];
+  const mdns = {
+    browse: (_options: unknown, onService: (service: unknown) => void) => {
+      for (const announcement of announcements) onService(announcement);
+      return { stop: () => {} };
+    },
+    publish: () => ({ stop: () => {} }),
+    shutdown: () => {},
+  } as unknown as MdnsPort;
+  const connector = new SendspinClientConnector(mdns);
+  const unwatch = connector.watchClient('sauna-licht');
+  try {
+    await settle(200);
+    assert.equal(dials, 0);
+  } finally {
+    unwatch();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test('loopback and unspecified addresses are told apart from dialable ones', () => {
+  for (const address of ['127.0.0.1', '127.4.5.6', '0.0.0.0', '::1', '::', '::ffff:127.0.0.1']) {
+    assert.equal(isLoopbackOrUnspecified(address), true, address);
+  }
+  for (const address of ['192.168.1.20', 'fe80::1%en0', 'fd00::20', '::ffff:192.168.1.20', 'sauna.local']) {
+    assert.equal(isLoopbackOrUnspecified(address), false, address);
+  }
+});
+
+test('sendspin rc2: retries back off exponentially, capped lower for a configured URL', () => {
+  const mdns = {
+    browse: () => ({ stop: () => {} }),
+    publish: () => ({ stop: () => {} }),
+    shutdown: () => {},
+  } as unknown as MdnsPort;
+  const connector = new SendspinClientConnector(mdns) as unknown as {
+    nextRetryDelayMs(endpoint: Record<string, unknown>): number;
+    retryRounds: Map<string, number>;
+  };
+  const delays = (endpoint: Record<string, unknown>, count: number): number[] =>
+    Array.from({ length: count }, () => connector.nextRetryDelayMs(endpoint));
+
+  const announced = { url: 'ws://192.168.1.20:8928/sendspin', reason: 'discovery', serviceKey: 'sauna-licht:8928' };
+  assert.deepEqual(delays(announced, 8), [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000]);
+
+  const configured = { url: 'ws://192.168.1.21:8928/sendspin', reason: 'discovery' };
+  assert.deepEqual(delays(configured, 4), [5_000, 10_000, 20_000, 30_000]);
+
+  const playing = { url: 'ws://192.168.1.22:8928/sendspin', reason: 'playback', serviceKey: 'sauna-audio:8928' };
+  assert.deepEqual(delays(playing, 3), [500, 1_000, 2_000]);
+
+  // A session that lasted starts the backoff over.
+  connector.retryRounds.delete(announced.url);
+  assert.deepEqual(delays(announced, 1), [5_000]);
 });

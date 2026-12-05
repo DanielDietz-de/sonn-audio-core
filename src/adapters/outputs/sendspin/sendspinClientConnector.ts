@@ -1,4 +1,5 @@
 import type { IncomingMessage } from 'node:http';
+import { isIPv4, isIPv6 } from 'node:net';
 import WebSocket from 'ws';
 import type { RawData } from 'ws';
 import { createLogger } from '@/shared/logging/logger';
@@ -12,6 +13,8 @@ interface Endpoint {
   candidateMatch: boolean;
   reason: 'discovery' | 'playback';
   clientId?: string;
+  /** The mDNS service the URL came from; absent for a configured or direct one. */
+  serviceKey?: string;
 }
 
 /** What a dialled socket showed of itself, kept to explain its close. */
@@ -45,8 +48,35 @@ const INIT_REJECTIONS: Record<string, string> = {
 const HELLO_WAIT_MS = 10_000;
 /** A connection that lasted this long was working; its drop is not a repeat of an earlier one. */
 const HEALTHY_SESSION_MS = 60_000;
+/** A dialled session that lasted this long worked; the retry backoff starts over after it. */
+const STABLE_SESSION_MS = 10_000;
+/** Ceiling of the retry backoff for a URL mDNS announced. */
+const RETRY_BACKOFF_CAP_MS = 300_000;
+/** Lower ceiling for a URL the operator configured: nothing else tells us it is back. */
+const CONFIGURED_RETRY_BACKOFF_CAP_MS = 30_000;
 /** The core protocol version node-sendspin speaks (`client/hello` `version`). */
 const SUPPORTED_PROTOCOL_VERSION = 1;
+
+/**
+ * RFC 3986 `path-absolute`: "/" followed by an optional non-empty segment and further
+ * "/"-separated segments, each made of `pchar` (unreserved, percent-encoded, sub-delims,
+ * ":" and "@"). So no "//" at the start, no query or fragment, no spaces.
+ */
+const PATH_ABSOLUTE = /^\/(?:(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})+(?:\/(?:[A-Za-z0-9\-._~!$&'()*+,;=:@]|%[0-9A-Fa-f]{2})*)*)?$/;
+
+/** Whether an advertised address is a loopback or unspecified one, which no other host can dial. */
+export function isLoopbackOrUnspecified(address: string): boolean {
+  const lower = address.trim().toLowerCase().replace(/%.*$/, '');
+  const v4 = lower.startsWith('::ffff:') ? lower.slice('::ffff:'.length) : lower;
+  if (isIPv4(v4)) {
+    return v4.startsWith('127.') || v4 === '0.0.0.0';
+  }
+  if (isIPv6(lower)) {
+    const compact = lower.replace(/(^|:)0+(?=[0-9a-f])/g, '$1');
+    return compact === '::1' || compact === '::' || compact === '0:0:0:0:0:0:0:1' || compact === '0:0:0:0:0:0:0:0';
+  }
+  return false;
+}
 
 /** Why a dialled socket closed, in words a log reader can act on. */
 export function describeDrop(trace: Omit<SocketTrace, 'helloTimer' | 'openedAt'>, code: number, reason: string): string {
@@ -122,6 +152,8 @@ export class SendspinClientConnector {
   private readonly failures = new Map<string, { count: number; lastError: string | null; suppressedUntil: number | null }>();
   private readonly lastAttempts = new Map<string, number>();
   private readonly retryTimers = new Map<string, NodeJS.Timeout>();
+  /** Retries in a row for a URL whose connections did not last; doubles the next delay. */
+  private readonly retryRounds = new Map<string, number>();
   private readonly knownServices = new Map<string, MdnsServiceRecord>();
   private readonly inboundClients = new Set<string>();
   private readonly directPortFallbackTried = new Set<string>();
@@ -129,6 +161,8 @@ export class SendspinClientConnector {
   private readonly resolveListeners = new Map<string, Set<(resolvedClientId: string) => void>>();
   private readonly lastDrops = new Map<string, { why: string; repeats: number }>();
   private readonly pairingRequired = new Map<string, SendspinPairingRequiredReason>();
+  /** Watched clients that ended a session with a goodbye that asks not to be redialled, by reason. */
+  private readonly goodbyeBlocks = new Map<string, string>();
   private browser: MdnsBrowser | null = null;
   private serverRegistration: MdnsRegistration | null = null;
 
@@ -164,6 +198,10 @@ export class SendspinClientConnector {
       return;
     }
     this.desiredReasons.set(normalized, 'playback');
+    // Playback asked for this client: that is the operator's call a no-redial goodbye waits for.
+    for (const id of [normalized, ...this.watchedIdsFor(normalized)]) {
+      this.goodbyeBlocks.delete(id);
+    }
     const url = this.clientSocketUrl.get(normalized);
     if (url) {
       this.lastAttempts.delete(url);
@@ -284,7 +322,29 @@ export class SendspinClientConnector {
     this.browser = this.mdns.browse(
       { type: 'sendspin', protocol: 'tcp' },
       (service) => this.handleService(service),
+      (service) => this.handleServiceRemoved(service),
     );
+  }
+
+  /**
+   * A client withdrew its mDNS service. messaging.md: while it is removed, a server SHOULD stop
+   * retrying an auto-reconnect and wait for an mDNS response to report the client again. So the
+   * URL it announced is no longer retried, nor redialled when a session on it ends; one the
+   * operator configured is, since it never came from mDNS.
+   */
+  private handleServiceRemoved(service: MdnsServiceRecord): void {
+    const key = this.serviceKey(service);
+    if (!this.knownServices.delete(key)) {
+      return;
+    }
+    this.log.info('Sendspin client withdrew its mDNS service; not redialing it until it is announced again', {
+      service: service.name,
+    });
+  }
+
+  /** Whether an endpoint came from an mDNS service that has since been withdrawn. */
+  private serviceWithdrawn(endpoint: Endpoint): boolean {
+    return !!endpoint.serviceKey && !this.knownServices.has(endpoint.serviceKey);
   }
 
   private retryKnownServices(): void {
@@ -295,6 +355,7 @@ export class SendspinClientConnector {
 
   private handleService(service: MdnsServiceRecord): void {
     const key = this.serviceKey(service);
+    const announcedAnew = !this.knownServices.has(key);
     this.knownServices.set(key, service);
     if (!this.desiredClientIds.size) {
       return;
@@ -307,12 +368,20 @@ export class SendspinClientConnector {
 
     const endpoint = this.toEndpoint(service, matchedClientId);
     if (endpoint) {
+      if (announcedAnew) {
+        // A service that is new, or back after it was withdrawn, is dialled now, however
+        // recently its URL was tried before it went away.
+        this.lastAttempts.delete(endpoint.url);
+      }
       this.connect(endpoint);
     }
   }
 
   private connect(endpoint: Endpoint): void {
     if (this.activeSockets.has(endpoint.url)) {
+      return;
+    }
+    if (endpoint.clientId && this.goodbyeBlocks.has(endpoint.clientId)) {
       return;
     }
     if (endpoint.clientId && this.inboundClients.has(endpoint.clientId)) {
@@ -450,6 +519,12 @@ export class SendspinClientConnector {
       trace.goodbye = session?.getLastGoodbyeReason() ?? null;
       trace.pairingRequired = session?.getPairingRequired?.() ?? null;
       const goodbyeReason = this.parseGoodbyeReason(reason) ?? trace.goodbye;
+      if (trace.openedAt !== null && Date.now() - trace.openedAt >= STABLE_SESSION_MS) {
+        this.retryRounds.delete(endpoint.url);
+      }
+      if (endpoint.clientId && goodbyeReason && this.shouldSuppressRetry(goodbyeReason)) {
+        this.blockRedial([endpoint.clientId], goodbyeReason);
+      }
       const shouldRetry =
         (matchedDesired || endpoint.candidateMatch) &&
         !this.shouldSuppressRetry(goodbyeReason);
@@ -547,21 +622,41 @@ export class SendspinClientConnector {
       return;
     }
 
-    const delayMs = endpoint.reason === 'playback' ? 500 : 5_000;
+    if (this.serviceWithdrawn(endpoint)) {
+      return;
+    }
     const failureMeta = this.failures.get(endpoint.url);
     const suppressedUntil = failureMeta?.suppressedUntil ?? null;
     if (suppressedUntil && Date.now() < suppressedUntil) {
       return;
     }
+    const delayMs = this.nextRetryDelayMs(endpoint);
     const timer = setTimeout(() => {
       this.retryTimers.delete(endpoint.url);
       const failureMeta = this.failures.get(endpoint.url);
       if (failureMeta?.suppressedUntil && Date.now() < failureMeta.suppressedUntil) {
         return;
       }
+      if (this.serviceWithdrawn(endpoint)) {
+        return;
+      }
       this.connect(endpoint);
     }, delayMs);
     this.retryTimers.set(endpoint.url, timer);
+  }
+
+  /**
+   * How long to wait before dialing `endpoint` again: the base delay, doubled for every retry in a
+   * row whose connection failed or did not last. messaging.md asks for backoff on repeated
+   * Noise-handshake failures, against tight reconnect loops; a refused connection or a hello the
+   * session turns down repeats just as tightly, so they back off too.
+   */
+  private nextRetryDelayMs(endpoint: Endpoint): number {
+    const base = endpoint.reason === 'playback' ? 500 : 5_000;
+    const cap = endpoint.serviceKey ? RETRY_BACKOFF_CAP_MS : CONFIGURED_RETRY_BACKOFF_CAP_MS;
+    const rounds = this.retryRounds.get(endpoint.url) ?? 0;
+    this.retryRounds.set(endpoint.url, rounds + 1);
+    return Math.min(base * 2 ** Math.min(rounds, 16), Math.max(cap, base));
   }
 
   private recordFailure(endpoint: Endpoint, message: string | null): void {
@@ -591,13 +686,31 @@ export class SendspinClientConnector {
     }
   }
 
+  /**
+   * The URL to dial for an announced client, or null when the announcement offers none we may use.
+   *
+   * connection.md: a server SHOULD only connect to an advertised address that is not a loopback
+   * or unspecified address, and only when the advertised `path` is an RFC 3986 `path-absolute`.
+   * A client that leaves `path` out is dialled on the default one, as before.
+   */
   private toEndpoint(service: MdnsServiceRecord, clientId: string): Endpoint | null {
     const address = this.pickAddress(service);
     if (!address || !service.port) {
-      this.log.debug('Sendspin mDNS entry missing address/port', { service: service.name });
+      this.log.debug('Sendspin mDNS entry missing a usable address/port', {
+        service: service.name,
+        addresses: service.addresses,
+      });
       return null;
     }
-    const path = this.normalizePathFromTxt(service.txt);
+    const advertisedPath = typeof service.txt?.path === 'string' ? service.txt.path : undefined;
+    if (advertisedPath !== undefined && !PATH_ABSOLUTE.test(advertisedPath)) {
+      this.log.debug('Sendspin mDNS entry advertises a path that is not path-absolute', {
+        service: service.name,
+        path: advertisedPath,
+      });
+      return null;
+    }
+    const path = this.normalizePathValue(advertisedPath);
     const hostFmt = address.includes(':') ? `[${address}]` : address;
     const url = `ws://${hostFmt}:${service.port}${path}`;
     return {
@@ -606,6 +719,7 @@ export class SendspinClientConnector {
       candidateMatch: true,
       reason: this.desiredReasons.get(clientId) ?? 'discovery',
       clientId,
+      serviceKey: this.serviceKey(service),
     };
   }
 
@@ -669,7 +783,11 @@ export class SendspinClientConnector {
   }
 
   private pickAddress(service: MdnsServiceRecord): string | null {
-    const addresses = (service.addresses || []).filter(Boolean) as string[];
+    const advertised = (service.addresses || []).filter(Boolean) as string[];
+    const addresses = advertised.filter((addr) => !isLoopbackOrUnspecified(addr));
+    if (advertised.length && !addresses.length) {
+      return null;
+    }
     const ipv4 = addresses.find((addr) => addr.includes('.'));
     if (ipv4) {
       return ipv4;
@@ -681,10 +799,6 @@ export class SendspinClientConnector {
       return service.name;
     }
     return null;
-  }
-
-  private normalizePathFromTxt(txt?: Record<string, unknown>): string {
-    return this.normalizePathValue(typeof txt?.path === 'string' ? txt.path : undefined);
   }
 
   private normalizePathValue(path?: string): string {
@@ -800,6 +914,9 @@ export class SendspinClientConnector {
       this.log.info('Sendspin client identified', { clientId: normalized });
     }
     this.inboundClients.add(normalized);
+    for (const id of [normalized, ...this.watchedIdsFor(normalized)]) {
+      this.goodbyeBlocks.delete(id);
+    }
   }
 
   /**
@@ -816,14 +933,36 @@ export class SendspinClientConnector {
       return;
     }
     this.inboundClients.delete(normalized);
-    if (this.shouldSuppressRetry(goodbyeReason ?? null)) {
+    if (goodbyeReason && this.shouldSuppressRetry(goodbyeReason)) {
+      this.blockRedial(this.watchedIdsFor(normalized), goodbyeReason);
       return;
     }
     this.redial(normalized);
   }
 
-  /** Dial every endpoint known for a watched client now, past the attempt interval. */
-  private redial(clientId: string): void {
+  /**
+   * Hold off every auto-reconnect to these clients after a goodbye that asks for that.
+   *
+   * messaging.md: after `another_server`, `user_request`, `pairing_required` or `unpaired` a
+   * server SHOULD NOT auto-reconnect, and an auto-reconnect includes one prompted by an mDNS
+   * response for the client, whether it reports a new service or updates a known one. Playback
+   * asked for on the client's zone, or the client connecting again, lifts it.
+   */
+  private blockRedial(clientIds: Iterable<string>, reason: string): void {
+    for (const id of clientIds) {
+      if (this.goodbyeBlocks.get(id) === reason) {
+        continue;
+      }
+      this.goodbyeBlocks.set(id, reason);
+      this.log.info('Sendspin client said goodbye; not redialing it until its zone plays again', {
+        clientId: id,
+        reason,
+      });
+    }
+  }
+
+  /** The watched (configured) ids that `clientId` is, or resolved to. */
+  private watchedIdsFor(clientId: string): Set<string> {
     const ids = new Set<string>();
     if (this.desiredClientIds.has(clientId)) {
       ids.add(clientId);
@@ -833,6 +972,12 @@ export class SendspinClientConnector {
         ids.add(configuredId);
       }
     }
+    return ids;
+  }
+
+  /** Dial every endpoint known for a watched client now, past the attempt interval. */
+  private redial(clientId: string): void {
+    const ids = this.watchedIdsFor(clientId);
     const endpoints = new Map<string, Endpoint>();
     for (const id of ids) {
       const direct = this.shouldUseDirectDial(id) ? this.buildDirectEndpoint(id) : null;
