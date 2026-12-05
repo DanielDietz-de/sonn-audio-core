@@ -35,8 +35,8 @@ export function parseCookies(req: IncomingMessage): Record<string, string> {
 }
 
 /**
- * Extract an opaque session identifier from the legacy bearer/query channel or a browser cookie.
- * Extraction is not authentication; getFromRequest validates expiry and the OIDC cookie binding.
+ * Extract an explicit legacy bearer or query credential.
+ * Explicit credentials never fall back to a cookie if validation fails.
  *
  * The cookie is HttpOnly + SameSite=Lax — secure for same-origin use, but a Lax cookie is not sent
  * on cross-site fetch/XHR, so the admin UI of one audioserver cannot call a peer's /admin/api with
@@ -44,7 +44,7 @@ export function parseCookies(req: IncomingMessage): Record<string, string> {
  * session cross-origin instead. Same-origin requests keep using the cookie; only cross-server
  * switching needs the token. Header takes precedence so an explicit token always wins.
  */
-export function extractSessionId(req: IncomingMessage): string | undefined {
+function extractExplicitSessionId(req: IncomingMessage): string | undefined {
   const auth = req.headers.authorization;
   if (auth) {
     const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
@@ -63,8 +63,13 @@ export function extractSessionId(req: IncomingMessage): string | undefined {
       }
     }
   }
+  return undefined;
+}
+
+/** Extract a presented session identifier for revocation and stale-session detection, not authentication. */
+export function extractSessionId(req: IncomingMessage): string | undefined {
   const cookies = parseCookies(req);
-  return cookies[OIDC_AUTH_COOKIE_NAME] || cookies[AUTH_COOKIE_NAME];
+  return extractExplicitSessionId(req) || cookies[OIDC_AUTH_COOKIE_NAME] || cookies[AUTH_COOKIE_NAME];
 }
 
 /** Store local/peer sessions on disk and keep OIDC sessions in memory only. */
@@ -116,22 +121,26 @@ export class AdminSessionStore {
     if (changed) this.persist();
   }
 
-  /** Resolve a non-expired session; OIDC sessions require the matching browser cookie. */
+  /**
+   * Resolve a valid session without changing credential precedence.
+   * Explicit bearer/query credentials authenticate legacy sessions only. Cookie-based
+   * requests prefer a valid OIDC session, then a valid local session; an expired or
+   * unknown OIDC cookie must never disable the documented local recovery path.
+   */
   public getFromRequest(req: IncomingMessage): AdminServerSession | null {
     this.cleanupExpired();
-    const sessionId = extractSessionId(req);
-    if (!sessionId) return null;
-    const session = this.sessions.get(sessionId);
-    if (!session) return null;
-    // OIDC sessions are same-origin, cookie-only. The legacy bearer/query-token
-    // mechanism remains available for local accounts and peer-server switching.
-    if (session.oidcSubject && parseCookies(req)[OIDC_AUTH_COOKIE_NAME] !== sessionId) return null;
-    if (session.expiresAt <= Date.now()) {
-      this.sessions.delete(sessionId);
-      this.persist();
-      return null;
+    const explicit = extractExplicitSessionId(req);
+    if (explicit) {
+      const session = this.sessions.get(explicit);
+      return session && !session.oidcSubject ? session : null;
     }
-    return session;
+    const cookies = parseCookies(req);
+    const oidcId = cookies[OIDC_AUTH_COOKIE_NAME];
+    const oidc = oidcId ? this.sessions.get(oidcId) : undefined;
+    if (oidc?.oidcSubject) return oidc;
+    const localId = cookies[AUTH_COOKIE_NAME];
+    const local = localId ? this.sessions.get(localId) : undefined;
+    return local && !local.oidcSubject ? local : null;
   }
 
   /** Issue a fresh cryptographically random session with the selected lifetime and identity kind. */
@@ -190,12 +199,20 @@ export class AdminSessionStore {
     return parts.join('; ');
   }
 
+  /** Serialize deletion of the isolated host-only OIDC session cookie. */
+  public buildExpiredOidcCookie(): string {
+    return [OIDC_AUTH_COOKIE_NAME + '=', 'Path=/', 'Secure', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'].join('; ');
+  }
+
+  /** Issue a local login cookie and clear any obsolete OIDC browser state. */
+  public buildLocalLoginCookies(req: IncomingMessage, session: AdminServerSession): string | string[] {
+    const cookie = this.buildCookie(req, session);
+    return isOidcEnabled() || parseCookies(req)[OIDC_AUTH_COOKIE_NAME] ? [cookie, this.buildExpiredOidcCookie()] : cookie;
+  }
+
   /** Clear both cookie kinds; a stale OIDC cookie must not shadow a later local login. */
   public buildExpiredCookies(req: IncomingMessage): string[] {
-    return [
-      this.buildExpiredCookie(req),
-      [OIDC_AUTH_COOKIE_NAME + '=', 'Path=/', 'Secure', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'].join('; '),
-    ];
+    return [this.buildExpiredCookie(req), this.buildExpiredOidcCookie()];
   }
 }
 

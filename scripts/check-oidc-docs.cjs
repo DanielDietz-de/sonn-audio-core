@@ -25,6 +25,7 @@ const targetFunctions = {
   'src/adapters/http/adminApi/auth/adminSessionStore.ts': [
     'parseCookies',
     'extractSessionId',
+    'extractExplicitSessionId',
     'constructor',
     'load',
     'persist',
@@ -35,6 +36,8 @@ const targetFunctions = {
     'buildCookie',
     'buildExpiredCookie',
     'buildExpiredCookies',
+    'buildExpiredOidcCookie',
+    'buildLocalLoginCookies',
     'isPublicAdminApiRoute',
   ],
   'src/adapters/http/adminApi/auth/authHandlers.ts': [
@@ -48,7 +51,7 @@ const targetFunctions = {
   'src/adapters/http/adminApi/misc/miscHandlers.ts': ['handleInfo'],
   'src/application/auth/localUsers.ts': ['isAdminLoginRequired'],
   'src/application/alerts/alertClipDuration.ts': ['cacheKey', 'remember', 'probeAlertDurationSeconds'],
-  'data/module_code/adminui/src/admin/services/auth.ts': ['canStartOidcLogin', 'startOidcLogin', 'consumeOidcLoginError', 'logoutAdmin'],
+  'data/module_code/adminui/src/admin/services/auth.ts': ['canStartOidcLogin', 'startOidcLogin', 'consumeOidcLoginError', 'fetchAdminSession', 'logoutAdmin'],
   'data/module_code/adminui/src/admin/services/statusApi.ts': ['fetchStatus'],
   'data/module_code/adminui/src/admin/features/LoginView.tsx': ['LoginView'],
   'data/module_code/adminui/src/admin/App.tsx': ['AppRoot', 'refreshApiStatus', 'handleSignOut'],

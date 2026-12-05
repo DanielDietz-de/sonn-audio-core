@@ -12,7 +12,7 @@ import { AdminSessionStore, isPublicAdminApiRoute } from '../src/adapters/http/a
 import { buildAuthRoutes } from '../src/adapters/http/adminApi/auth/authHandlers';
 import { buildOidcRoutes } from '../src/adapters/http/adminApi/auth/oidcHandlers';
 import { readOidcSettings } from '../src/config/oidc';
-import { isOidcRequestAllowed } from '../src/adapters/http/adminApi/auth/oidcRequestPolicy';
+import { isOidcRequestAllowed, oidcClientKey } from '../src/adapters/http/adminApi/auth/oidcRequestPolicy';
 import { AUTH_COOKIE_NAME, OIDC_AUTH_COOKIE_NAME } from '../src/adapters/http/adminApi/auth/types';
 import { isAdminLoginRequired } from '../src/application/auth/localUsers';
 import type { AudioServerConfig } from '../src/domain/config/types';
@@ -196,4 +196,37 @@ test('OIDC admin mutations reject sibling domains and missing browser origin evi
   );
   assert.equal(isOidcRequestAllowed(request('/admin/api/auth/logout', AUTH_COOKIE_NAME + '=local'), 'POST', env), true);
   assert.equal(isOidcRequestAllowed(base, 'POST', { SONN_OIDC_ENABLED: 'false' }), true);
+});
+
+test('Expired OIDC browser state does not shadow a valid local recovery session', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sonn-oidc-local-recovery-'));
+  try {
+    const store = new AdminSessionStore(join(dir, 'sessions.json'));
+    const local = store.create('recovery');
+    const oidc = store.create('sso', { oidcSubject: 'subject', ttlMs: 300000 });
+    const legacy = AUTH_COOKIE_NAME + '=' + local.id;
+    const current = OIDC_AUTH_COOKIE_NAME + '=' + oidc.id;
+    const stale = OIDC_AUTH_COOKIE_NAME + '=unknown';
+    assert.deepEqual(store.getFromRequest(request('/admin/api/auth/me', stale + '; ' + legacy)), local);
+    assert.deepEqual(store.getFromRequest(request('/admin/api/auth/me', current + '; ' + legacy)), oidc);
+    assert.equal(store.getFromRequest(request('/admin/api/auth/me', current, 'Bearer ' + oidc.id)), null);
+    assert.equal(store.getFromRequest(request('/admin/api/auth/me', legacy, 'Bearer unknown')), null);
+    const cookies = store.buildLocalLoginCookies(request('/admin/api/auth/login', stale), local);
+    assert.ok(
+      Array.isArray(cookies) && cookies.some((value) => value.startsWith(OIDC_AUTH_COOKIE_NAME + '=') && value.endsWith('Max-Age=0')),
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OIDC admission trusts forwarded addresses only at the configured loopback proxy', () => {
+  const req = request('/admin/api/auth/oidc/login');
+  const forwarded = { 'x-forwarded-for': '192.0.2.5' };
+  const direct = { ...req, headers: forwarded, socket: { remoteAddress: '192.0.2.8' } } as unknown as IncomingMessage;
+  const proxy = { ...req, headers: forwarded, socket: { remoteAddress: '::ffff:127.0.0.1' } } as unknown as IncomingMessage;
+  assert.equal(oidcClientKey(direct, true), '192.0.2.8');
+  assert.equal(oidcClientKey(proxy, false), '127.0.0.1');
+  assert.equal(oidcClientKey(proxy, true), '192.0.2.5');
+  assert.equal(oidcClientKey({ ...proxy, headers: { 'x-forwarded-for': '192.0.2.5, 192.0.2.6' } } as unknown as IncomingMessage, true), '127.0.0.1');
 });

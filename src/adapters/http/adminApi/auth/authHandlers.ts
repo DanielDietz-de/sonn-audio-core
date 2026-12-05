@@ -94,7 +94,7 @@ async function handleAuthSetup(
   });
 
   const session = deps.sessionStore.create(username);
-  res.setHeader('Set-Cookie', deps.sessionStore.buildCookie(req, session));
+  res.setHeader('Set-Cookie', deps.sessionStore.buildLocalLoginCookies(req, session));
   deps.sendJson(res, 200, {
     ok: true,
     username,
@@ -136,7 +136,7 @@ async function handleAuthLogin(
       return;
     }
     const session = deps.sessionStore.create(username);
-    res.setHeader('Set-Cookie', deps.sessionStore.buildCookie(req, session));
+    res.setHeader('Set-Cookie', deps.sessionStore.buildLocalLoginCookies(req, session));
     deps.sendJson(res, 200, {
       ok: true,
       username,
@@ -186,7 +186,7 @@ async function handleAuthLogin(
     }
 
     const session = deps.sessionStore.create(username);
-    res.setHeader('Set-Cookie', deps.sessionStore.buildCookie(req, session));
+    res.setHeader('Set-Cookie', deps.sessionStore.buildLocalLoginCookies(req, session));
     deps.sendJson(res, 200, {
       ok: true,
       username,

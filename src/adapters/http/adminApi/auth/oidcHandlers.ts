@@ -11,6 +11,7 @@ import { type AdminSessionStore, parseCookies } from '@/adapters/http/adminApi/a
 import { DiscoveryOidcClient, type OidcClient } from '@/adapters/http/adminApi/auth/oidcClient';
 import { OIDC_TRANSACTION_COOKIE, OidcTransactions, oidcTransactionCookie } from '@/adapters/http/adminApi/auth/oidcTransactions';
 import type { Route } from '@/adapters/http/adminApi/routeTypes';
+import { oidcClientKey } from '@/adapters/http/adminApi/auth/oidcRequestPolicy';
 
 /** Dependencies supplied by the existing admin API; no access to provider credentials in the UI. */
 type OidcHandlerDeps = {
@@ -68,9 +69,9 @@ export function buildOidcRoutes(
       method: 'GET',
       pattern: /^\/auth\/oidc\/login$/,
       /** Initiate an authorization attempt without exposing the verifier or provider credentials. */
-      handler: async (_req, res) => {
+      handler: async (req, res) => {
         noCache(res);
-        const transaction = transactions.begin();
+        const transaction = transactions.begin(Date.now(), oidcClientKey(req, settings.trustLoopbackProxy));
         if (!transaction) {
           fail(res, 'busy');
           return;

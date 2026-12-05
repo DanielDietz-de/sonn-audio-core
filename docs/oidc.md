@@ -38,6 +38,7 @@ Set the following environment variables on the core process:
 | SONN_OIDC_ADMIN_GROUP | Yes | Exact group allowed to administer the server |
 | SONN_OIDC_GROUPS_CLAIM | No | ID-token claim; defaults to groups |
 | SONN_OIDC_SCOPE | No | Defaults to openid profile; add provider-specific scopes if needed |
+| SONN_OIDC_TRUST_LOOPBACK_PROXY | No | true only for a trusted loopback proxy that overwrites X-Forwarded-For with one client IP |
 | SONN_OIDC_SESSION_SECONDS | No | Local session lifetime, 300-43200 seconds; default 3600 |
 
 Example (values are placeholders, not actual credentials):
@@ -63,8 +64,11 @@ Do not disable TLS certificate validation.
   create a local account or store the identity provider password.
 - Discovery, authorization-code exchange and ID-token validation use
   openid-client. Login transactions use PKCE S256, state, nonce and a
-  short-lived browser-binding cookie. They are bounded, expire in five minutes,
-  and are consumed once.
+  short-lived browser-binding cookie. At most eight transactions per client and
+  256 globally may be pending. They expire in five minutes and are consumed once.
+  For a loopback reverse proxy, explicitly enable SONN_OIDC_TRUST_LOOPBACK_PROXY
+  only when the proxy replaces untrusted X-Forwarded-For with one client IP.
+  Use network-level rate limiting for distributed denial-of-service protection.
 - OIDC admin sessions use a distinct host-only, cookie-only Secure, HttpOnly,
   SameSite=Lax cookie with a lifetime matching the session. They are
   memory-resident. State-changing admin requests carrying this cookie must originate

@@ -9,6 +9,7 @@ import { randomNonce, randomPKCECodeVerifier, randomState } from 'openid-client'
 export const OIDC_TRANSACTION_COOKIE = '__Host-sonn_oidc_transaction';
 const TRANSACTION_TTL_MS = 5 * 60 * 1000;
 const MAX_TRANSACTIONS = 256;
+const MAX_TRANSACTIONS_PER_CLIENT = 8;
 
 /** Server-only transient authorization state; never log or persist these values. */
 export interface OidcTransaction {
@@ -21,19 +22,23 @@ export interface OidcTransaction {
 
 /** A bounded, short-lived, single-use transaction store bound to the initiating browser. */
 export class OidcTransactions {
-  private readonly pending = new Map<string, OidcTransaction>();
+  private readonly pending = new Map<string, OidcTransaction & { clientKey: string }>();
 
   /**
    * Allocate an independent login attempt after pruning expired state.
    * @param now Current epoch milliseconds; injectable for expiry tests.
-   * @returns Fresh transaction, or null if the bounded store is full.
+   * @param clientKey Normalized network client identity; never a browser-supplied arbitrary value.
+   * @returns Fresh transaction, or null if the client or global admission limit is reached.
    */
-  public begin(now = Date.now()): OidcTransaction | null {
+  public begin(now = Date.now(), clientKey = 'unknown'): OidcTransaction | null {
+    let clientPending = 0;
     for (const [state, transaction] of this.pending) {
       if (transaction.expiresAt <= now) this.pending.delete(state);
+      else if (transaction.clientKey === clientKey) clientPending++;
     }
-    if (this.pending.size >= MAX_TRANSACTIONS) return null;
-    const transaction: OidcTransaction = {
+    if (this.pending.size >= MAX_TRANSACTIONS || clientPending >= MAX_TRANSACTIONS_PER_CLIENT) return null;
+    const transaction: OidcTransaction & { clientKey: string } = {
+      clientKey,
       state: randomState(),
       nonce: randomNonce(),
       verifier: randomPKCECodeVerifier(),

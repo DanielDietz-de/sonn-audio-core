@@ -15,6 +15,8 @@ export interface OidcSettings {
   groupsClaim: string;
   scope: string;
   sessionSeconds: number;
+  /** Accept a single forwarded client address only from an explicitly trusted loopback proxy. */
+  trustLoopbackProxy?: boolean;
 }
 
 /** Report the explicit OIDC opt-in without reading a secret file. */
@@ -72,6 +74,9 @@ export function readOidcSettings(env: NodeJS.ProcessEnv = process.env): OidcSett
   if (!scope.split(/\s+/).includes('openid') || scope.split(/\s+/).includes('offline_access')) {
     throw new Error('OIDC scope must include openid and must not request offline_access');
   }
+  if (env.SONN_OIDC_TRUST_LOOPBACK_PROXY && !['true', 'false'].includes(env.SONN_OIDC_TRUST_LOOPBACK_PROXY)) {
+    throw new Error('SONN_OIDC_TRUST_LOOPBACK_PROXY must be true or false');
+  }
   const sessionSeconds = Number(env.SONN_OIDC_SESSION_SECONDS ?? '3600');
   if (!Number.isInteger(sessionSeconds) || sessionSeconds < 300 || sessionSeconds > 43200) {
     throw new Error('OIDC session lifetime must be 300 to 43200 seconds');
@@ -85,5 +90,6 @@ export function readOidcSettings(env: NodeJS.ProcessEnv = process.env): OidcSett
     groupsClaim: env.SONN_OIDC_GROUPS_CLAIM?.trim() || 'groups',
     scope,
     sessionSeconds,
+    trustLoopbackProxy: env.SONN_OIDC_TRUST_LOOPBACK_PROXY === 'true',
   };
 }

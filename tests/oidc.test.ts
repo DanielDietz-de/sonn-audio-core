@@ -28,6 +28,8 @@ test('OIDC is disabled by default and rejects incomplete or insecure settings', 
   assert.throws(() => readOidcSettings({ ...env, SONN_OIDC_SESSION_SECONDS: '0' }));
   assert.throws(() => readOidcSettings({ ...env, SONN_OIDC_SCOPE: 'openid offline_access' }));
   assert.equal(settings.sessionSeconds, 3600);
+  assert.equal(settings.trustLoopbackProxy, false);
+  assert.throws(() => readOidcSettings({ ...env, SONN_OIDC_TRUST_LOOPBACK_PROXY: 'yes' }));
 });
 
 test('OIDC transactions are browser-bound, single-use and expire', () => {
@@ -45,7 +47,7 @@ test('OIDC transactions are browser-bound, single-use and expire', () => {
 
 test('OIDC transaction storage is bounded and recovers after expiry', () => {
   const store = new OidcTransactions();
-  for (let i = 0; i < 256; i++) assert.ok(store.begin(0));
+  for (let i = 0; i < 256; i++) assert.ok(store.begin(0, 'client-' + i));
   assert.equal(store.begin(1), null);
   assert.ok(store.begin(300000));
 });
@@ -65,4 +67,12 @@ test('OIDC callback origin is taken from configuration', () => {
   assert.equal(callback.origin, 'https://audio.example.test');
   assert.equal(callback.pathname, '/admin/api/auth/oidc/callback');
   assert.equal(callback.searchParams.get('code'), 'example');
+});
+
+test('One client cannot exhaust the shared OIDC login transaction pool', () => {
+  const store = new OidcTransactions();
+  for (let i = 0; i < 8; i++) assert.ok(store.begin(0, 'client-a'));
+  assert.equal(store.begin(1, 'client-a'), null);
+  assert.ok(store.begin(1, 'client-b'));
+  assert.ok(store.begin(300000, 'client-a'));
 });
