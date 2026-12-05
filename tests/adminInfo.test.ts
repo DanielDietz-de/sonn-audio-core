@@ -142,6 +142,8 @@ test('only the routes that must answer before login are exempt from auth', () =>
     ['/auth/login', 'POST'],
     ['/auth/logout', 'POST'],
     ['/auth/me', 'GET'],
+    ['/auth/oidc/login', 'GET'],
+    ['/auth/oidc/callback', 'GET'],
     // Spotify redirects the browser here.
     ['/spotify/auth/callback', 'GET'],
     // The admin UI's server switcher reads this from the origin server, so it keeps a

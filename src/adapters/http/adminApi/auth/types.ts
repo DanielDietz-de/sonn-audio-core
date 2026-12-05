@@ -3,6 +3,8 @@ export type AdminServerSession = {
   username: string;
   createdAt: number;
   expiresAt: number;
+  /** Stable provider subject for OIDC sessions, which never enter the local user store. */
+  oidcSubject?: string;
 };
 
 export type HashAlgorithm = 'SHA1' | 'SHA256';

@@ -1,4 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isOidcEnabled, readOidcSettings } from '@/config/oidc';
+import { buildOidcRoutes } from '@/adapters/http/adminApi/auth/oidcHandlers';
 import type { ComponentLogger } from '@/shared/logging/logger';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type { Route } from '@/adapters/http/adminApi/routeTypes';
@@ -24,7 +26,9 @@ export type AuthHandlerDeps = {
 };
 
 export function buildAuthRoutes(deps: AuthHandlerDeps): Route[] {
+  const oidc = readOidcSettings();
   return [
+    ...(oidc ? buildOidcRoutes(deps, oidc) : []),
     {
       method: 'POST',
       pattern: /^\/auth\/setup$/,
@@ -57,7 +61,9 @@ async function handleAuthSetup(
   res: ServerResponse,
   deps: AuthHandlerDeps,
 ): Promise<void> {
-  if (hasAdminUser(deps.configPort)) {
+  // An enabled OIDC provider owns first-run authentication. Do not let an
+  // anonymous visitor create a local administrator while SSO is configured.
+  if (isOidcEnabled() || hasAdminUser(deps.configPort)) {
     deps.sendJson(res, 409, { error: 'already-set-up' });
     return;
   }

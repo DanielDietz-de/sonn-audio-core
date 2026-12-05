@@ -1,4 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
+import { isOidcEnabled } from '@/config/oidc';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type { UserAccount } from '@/domain/config/types';
 import { decryptSecret, encryptSecret, isEncrypted } from '@/application/auth/secretStore';
@@ -62,7 +63,7 @@ export function hasAdminUser(config: ConfigPort): boolean {
  * to anyone on the network (#443).
  */
 export function isAdminLoginRequired(config: ConfigPort): boolean {
-  if (hasAdminUser(config)) return true;
+  if (isOidcEnabled() || hasAdminUser(config)) return true;
   const audioserver = config.getConfig().system?.audioserver;
   return audioserver?.paired === true && audioserver?.loxoneEnabled === true;
 }

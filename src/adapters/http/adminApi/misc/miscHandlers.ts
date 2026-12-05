@@ -28,6 +28,7 @@ import { logBuffer } from '@/shared/logging/logBuffer';
 import type { LogLevel } from '@/types/logLevel';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import { hasAdminUser, isAdminLoginRequired } from '@/application/auth/localUsers';
+import { isOidcEnabled } from '@/config/oidc';
 import { extractSessionId } from '@/adapters/http/adminApi/auth/adminSessionStore';
 import type { GroupManagerReadPort } from '@/application/groups/groupManager';
 import type { SnapcastCore } from '@/adapters/outputs/snapcast/snapcastCore';
@@ -427,6 +428,8 @@ function handleInfo(
       // Whether the admin UI shows its login, also true on a server connected to a Miniserver
       // that has no admin account here yet: its Loxone users log in (#443).
       loginRequired: isAdminLoginRequired(deps.configPort),
+      // A capability flag only; do not disclose the issuer, client or group before login.
+      ...(isOidcEnabled() ? { oidcEnabled: true } : {}),
     };
 
     if (!deps.isAuthenticated(req)) {

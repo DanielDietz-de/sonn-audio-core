@@ -1,0 +1,94 @@
+# OpenID Connect for the admin console
+
+OIDC is optional and disabled by default. It authenticates administrators of the
+web console. Existing local and Loxone logins, music-service accounts, the player
+API and Subsonic authentication retain their existing behavior.
+
+## Provider registration
+
+Register a confidential web application with your identity provider. Enable
+Authorization Code flow, PKCE S256, signed ID tokens (for example RS256), and
+client_secret_basic token authentication. Register exactly this redirect URI
+(replace the example host):
+
+    https://audio.example.org/admin/api/auth/oidc/callback
+
+The provider must place the configured administrator group claim in the signed
+ID token. A valid account without the exact configured group cannot authenticate
+to the admin console. The provider's issuer must match its discovery metadata
+exactly, including any trailing slash.
+
+For Authentik, create an OAuth2/OpenID provider and application, configure the
+strict redirect URI, bind the required group to the application, and use a scope
+mapping that exposes the relevant groups in the ID token. The default claim is
+groups. Configure MFA and other authentication policy at the identity provider.
+
+## Server settings
+
+Set the following environment variables on the core process:
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| SONN_OIDC_ENABLED | Yes, to enable | true; defaults to disabled |
+| SONN_OIDC_ISSUER | Yes | Exact HTTPS issuer identifier |
+| SONN_OIDC_CLIENT_ID | Yes | Confidential client ID |
+| SONN_OIDC_CLIENT_SECRET_FILE | One secret source | Path to a protected secret file |
+| SONN_OIDC_CLIENT_SECRET | Alternative | Confidential client secret |
+| SONN_OIDC_REDIRECT_URI | Yes | Exact external HTTPS callback |
+| SONN_OIDC_ADMIN_GROUP | Yes | Exact group allowed to administer the server |
+| SONN_OIDC_GROUPS_CLAIM | No | ID-token claim; defaults to groups |
+| SONN_OIDC_SCOPE | No | Defaults to openid profile; add provider-specific scopes if needed |
+| SONN_OIDC_SESSION_SECONDS | No | Local session lifetime, 300-43200 seconds; default 3600 |
+
+Example (values are placeholders, not actual credentials):
+
+    SONN_OIDC_ENABLED=true
+    SONN_OIDC_ISSUER=https://idp.example.org/application/o/sonn/
+    SONN_OIDC_CLIENT_ID=sonn
+    SONN_OIDC_CLIENT_SECRET_FILE=/run/secrets/sonn_oidc_client_secret
+    SONN_OIDC_REDIRECT_URI=https://audio.example.org/admin/api/auth/oidc/callback
+    SONN_OIDC_ADMIN_GROUP=sonn-admins
+
+Mount the secret read-only and restrict it to the core process. Do not commit
+secrets, provider configuration, or real callback credentials. If the identity
+provider uses a private CA, install its CA certificate in the runtime trust
+store (for Node.js, NODE_EXTRA_CA_CERTS may be used at process startup).
+Do not disable TLS certificate validation.
+
+## Behavior and security boundaries
+
+- In OIDC mode, the admin API requires authentication from first startup.
+  The anonymous local-administrator creation endpoint is disabled.
+- A successful authorized OIDC login completes the initial setup; it does not
+  create a local account or store the identity provider password.
+- Discovery, authorization-code exchange and ID-token validation use
+  openid-client. Login transactions use PKCE S256, state, nonce and a
+  short-lived browser-binding cookie. They are bounded, expire in five minutes,
+  and are consumed once.
+- OIDC admin sessions are cookie-only, Secure, HttpOnly, SameSite=Lax and
+  memory-resident. Provider tokens are not stored or exposed. A restart
+  invalidates OIDC sessions. Group membership is checked on every new login;
+  changes at the provider take effect for an existing session on expiry or
+  sign-out. Local sign-out revokes the application session, not the global
+  identity-provider session. There is no refresh-token or global logout flow.
+- OIDC login requires the console's canonical HTTPS origin; cross-origin peer
+  switching via bearer tokens is still available for existing local accounts.
+- Invalid configuration fails closed. An identity-provider outage does not
+  grant access. Keep a pre-existing, strong local administrator account as
+  a break-glass option where operationally required.
+- Before disabling OIDC on a server bootstrapped solely through OIDC, create
+  and verify a local admin account. Never expose the unauthenticated first-run
+  interface during a rollback.
+- This is admin authentication, not an access-control layer for the player,
+  UPnP, Sonos, Loxone, Subsonic or other LAN-facing protocols. Keep the
+  backend port restricted to trusted networks and terminate HTTPS at a
+  reverse proxy; do not expose unrestricted playback/control APIs to the
+  internet. Avoid logging authorization callback query strings.
+
+## Validation
+
+Test successful sign-in with an allowed group, rejection of a valid user outside
+the group, invalid/expired/replayed login transactions, provider unavailability,
+logout, session expiry, restart, and fallback local authentication. Verify that
+the standalone player and Subsonic service accounts remain unaffected. Use a
+test provider and a fresh browser profile for the end-to-end checks.

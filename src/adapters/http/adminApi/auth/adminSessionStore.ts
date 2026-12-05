@@ -2,11 +2,8 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
-import {
-  AUTH_COOKIE_NAME,
-  SESSION_TTL_MS,
-  type AdminServerSession,
-} from '@/adapters/http/adminApi/auth/types';
+import { isOidcEnabled } from '@/config/oidc';
+import { AUTH_COOKIE_NAME, SESSION_TTL_MS, type AdminServerSession } from '@/adapters/http/adminApi/auth/types';
 
 // Sessions live next to the config so they survive a server restart — otherwise
 // every restart would force a re-login. Random 32-byte ids, same trust level as
@@ -65,19 +62,19 @@ export function extractSessionId(req: IncomingMessage): string | undefined {
 export class AdminSessionStore {
   private readonly sessions = new Map<string, AdminServerSession>();
 
-  constructor() {
+  constructor(private readonly sessionsPath = SESSIONS_PATH) {
     this.load();
   }
 
   /** Best-effort load of persisted sessions, pruning any that already expired. */
   private load(): void {
     try {
-      const raw = readFileSync(SESSIONS_PATH, 'utf8');
+      const raw = readFileSync(this.sessionsPath, 'utf8');
       const parsed = JSON.parse(raw) as AdminServerSession[];
       const now = Date.now();
       if (Array.isArray(parsed)) {
         for (const s of parsed) {
-          if (s && typeof s.id === 'string' && typeof s.expiresAt === 'number' && s.expiresAt > now) {
+          if (s && !s.oidcSubject && typeof s.id === 'string' && typeof s.expiresAt === 'number' && s.expiresAt > now) {
             this.sessions.set(s.id, s);
           }
         }
@@ -90,7 +87,8 @@ export class AdminSessionStore {
   /** Best-effort persist so a restart doesn't invalidate active sessions. */
   private persist(): void {
     try {
-      writeFileSync(SESSIONS_PATH, JSON.stringify([...this.sessions.values()]));
+      // An OIDC session must not survive restart or a change to the provider configuration.
+      writeFileSync(this.sessionsPath, JSON.stringify([...this.sessions.values()].filter((session) => !session.oidcSubject)));
     } catch {
       // Non-fatal: a login still works this run, it just won't survive a restart.
     }
@@ -113,6 +111,9 @@ export class AdminSessionStore {
     if (!sessionId) return null;
     const session = this.sessions.get(sessionId);
     if (!session) return null;
+    // OIDC sessions are same-origin, cookie-only. The legacy bearer/query-token
+    // mechanism remains available for local accounts and peer-server switching.
+    if (session.oidcSubject && parseCookies(req)[AUTH_COOKIE_NAME] !== sessionId) return null;
     if (session.expiresAt <= Date.now()) {
       this.sessions.delete(sessionId);
       this.persist();
@@ -121,48 +122,41 @@ export class AdminSessionStore {
     return session;
   }
 
-  public create(username: string): AdminServerSession {
+  public create(username: string, options: { oidcSubject?: string; ttlMs?: number } = {}): AdminServerSession {
     this.cleanupExpired();
     const now = Date.now();
     const session: AdminServerSession = {
       id: randomBytes(32).toString('hex'),
       username,
       createdAt: now,
-      expiresAt: now + SESSION_TTL_MS,
+      expiresAt: now + (options.ttlMs ?? SESSION_TTL_MS),
+      ...(options.oidcSubject ? { oidcSubject: options.oidcSubject } : {}),
     };
     this.sessions.set(session.id, session);
-    this.persist();
+    if (!session.oidcSubject) this.persist();
     return session;
   }
 
   public clearFromRequest(req: IncomingMessage): void {
-    const sessionId = extractSessionId(req);
-    if (!sessionId) return;
-    if (this.sessions.delete(sessionId)) this.persist();
+    const ids = new Set([extractSessionId(req), parseCookies(req)[AUTH_COOKIE_NAME]]);
+    let changed = false;
+    for (const id of ids) {
+      if (id && this.sessions.delete(id)) changed = true;
+    }
+    if (changed) this.persist();
   }
 
   public buildCookie(req: IncomingMessage, session: AdminServerSession): string {
-    const parts = [
-      `${AUTH_COOKIE_NAME}=${encodeURIComponent(session.id)}`,
-      'Path=/admin/api',
-      'HttpOnly',
-      'SameSite=Lax',
-    ];
-    if ((req.socket as { encrypted?: boolean }).encrypted) {
+    const parts = [`${AUTH_COOKIE_NAME}=${encodeURIComponent(session.id)}`, 'Path=/admin/api', 'HttpOnly', 'SameSite=Lax'];
+    if (session.oidcSubject || isOidcEnabled() || (req.socket as { encrypted?: boolean }).encrypted) {
       parts.push('Secure');
     }
     return parts.join('; ');
   }
 
   public buildExpiredCookie(req: IncomingMessage): string {
-    const parts = [
-      `${AUTH_COOKIE_NAME}=`,
-      'Path=/admin/api',
-      'HttpOnly',
-      'SameSite=Lax',
-      'Max-Age=0',
-    ];
-    if ((req.socket as { encrypted?: boolean }).encrypted) {
+    const parts = [`${AUTH_COOKIE_NAME}=`, 'Path=/admin/api', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+    if (isOidcEnabled() || (req.socket as { encrypted?: boolean }).encrypted) {
       parts.push('Secure');
     }
     return parts.join('; ');
@@ -177,6 +171,8 @@ export function isPublicAdminApiRoute(pathname: string, method: string): boolean
   if (pathname === '/auth/login' && method === 'POST') return true;
   if (pathname === '/auth/logout' && method === 'POST') return true;
   if (pathname === '/auth/me' && method === 'GET') return true;
+  // Browser navigations before login; the callback validates a one-use transaction.
+  if (method === 'GET' && (pathname === '/auth/oidc/login' || pathname === '/auth/oidc/callback')) return true;
   if (/^\/spotify\/auth\/callback/.test(pathname)) return true;
   // Read-only list of peer audioservers (LAN-local, low-sensitivity) — the
   // player reads this to discover/switch servers without an admin login.
