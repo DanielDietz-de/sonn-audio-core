@@ -17,6 +17,9 @@ import { AUTH_COOKIE_NAME, OIDC_AUTH_COOKIE_NAME } from '../src/adapters/http/ad
 import { isAdminLoginRequired } from '../src/application/auth/localUsers';
 import type { AudioServerConfig } from '../src/domain/config/types';
 import type { ConfigPort } from '../src/ports/ConfigPort';
+import type { StoragePort } from '../src/ports/StoragePort';
+import { ConfigRepository } from '../src/application/config/configRepository';
+import { ConfigAdapter } from '../src/adapters/config/ConfigAdapter';
 
 const env = {
   SONN_OIDC_ENABLED: 'true',
@@ -157,6 +160,7 @@ test('OIDC callback rejects an unrelated browser and replay and completes author
     assert.equal(success.raw.statusCode, 303);
     assert.equal(success.headers.get('location'), '/admin/');
     assert.equal(config.system.audioserver.setupComplete, true);
+    assert.equal(config.system.audioserver.oidcEnrollmentComplete, true);
     assert.deepEqual(config.system.users, []);
     const cookies = success.headers.get('set-cookie') as string[];
     const session = sessionStore.getFromRequest(request('/admin/api/auth/me', cookies[1]!.split(';')[0]));
@@ -228,5 +232,89 @@ test('OIDC admission trusts forwarded addresses only at the configured loopback 
   assert.equal(oidcClientKey(direct, true), '192.0.2.8');
   assert.equal(oidcClientKey(proxy, false), '127.0.0.1');
   assert.equal(oidcClientKey(proxy, true), '192.0.2.5');
-  assert.equal(oidcClientKey({ ...proxy, headers: { 'x-forwarded-for': '192.0.2.5, 192.0.2.6' } } as unknown as IncomingMessage, true), '127.0.0.1');
+  assert.equal(
+    oidcClientKey({ ...proxy, headers: { 'x-forwarded-for': '192.0.2.5, 192.0.2.6' } } as unknown as IncomingMessage, true),
+    '127.0.0.1',
+  );
+});
+
+test('Completed OIDC enrollment stays closed after the provider is disabled', async () => {
+  const saved = process.env.SONN_OIDC_ENABLED;
+  const dir = mkdtempSync(join(tmpdir(), 'sonn-oidc-disabled-'));
+  try {
+    process.env.SONN_OIDC_ENABLED = 'false';
+    const { config, configPort } = configFixture();
+    config.system.audioserver.setupComplete = true;
+    // The durable marker distinguishes OIDC enrollment from older standalone
+    // configurations whose legacy welcome flag alone did not require a login.
+    assert.equal(isAdminLoginRequired(configPort), false);
+    config.system.audioserver.oidcEnrollmentComplete = true;
+    assert.equal(isAdminLoginRequired(configPort), true);
+    config.system.audioserver.setupComplete = false;
+    assert.equal(isAdminLoginRequired(configPort), true);
+    let status = 0;
+    const routes = buildAuthRoutes({
+      configPort,
+      sessionStore: new AdminSessionStore(join(dir, 'sessions.json')),
+      miniserverAuthClient: {} as never,
+      log: {} as never,
+      readJsonBody: async () => {
+        throw new Error('anonymous enrollment recovery must not read credentials');
+      },
+      sendJson: (_res, code) => {
+        status = code;
+      },
+    });
+    const setup = routes.find((route) => route.pattern.test('/auth/setup'))!;
+    await setup.handler(request('/admin/api/auth/setup'), response().res, [] as unknown as RegExpMatchArray, '/auth/setup');
+    assert.equal(status, 409);
+    assert.deepEqual(config.system.users, []);
+    assert.equal(
+      routes.some((route) => route.pattern.test('/auth/oidc/login')),
+      false,
+    );
+  } finally {
+    if (saved === undefined) delete process.env.SONN_OIDC_ENABLED;
+    else process.env.SONN_OIDC_ENABLED = saved;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('OIDC enrollment survives configuration serialization and a new process-local repository', async () => {
+  const saved = process.env.SONN_OIDC_ENABLED;
+  let serialized: string | undefined;
+  const storage: StoragePort = {
+    /** Read a serialized configuration, without sharing mutable references across repositories. */
+    async readJson<T>(_path: string, fallback: T): Promise<T> {
+      return serialized === undefined ? fallback : (JSON.parse(serialized) as T);
+    },
+    /** Persist only a JSON snapshot, as the real storage adapter does. */
+    async writeJson(_path: string, data: unknown): Promise<void> {
+      serialized = JSON.stringify(data);
+    },
+    /** This single-document test does not enumerate storage. */
+    async list(): Promise<string[]> {
+      return [];
+    },
+    /** Model deletion of the persisted configuration if requested. */
+    async remove(): Promise<void> {
+      serialized = undefined;
+    },
+  };
+  try {
+    process.env.SONN_OIDC_ENABLED = 'false';
+    const original = new ConfigAdapter(new ConfigRepository(storage));
+    await original.load();
+    await original.updateConfig((config) => {
+      config.system.audioserver.setupComplete = true;
+      config.system.audioserver.oidcEnrollmentComplete = true;
+    });
+    const restarted = new ConfigAdapter(new ConfigRepository(storage));
+    await restarted.load();
+    assert.equal(restarted.getConfig().system.audioserver.oidcEnrollmentComplete, true);
+    assert.equal(isAdminLoginRequired(restarted), true);
+  } finally {
+    if (saved === undefined) delete process.env.SONN_OIDC_ENABLED;
+    else process.env.SONN_OIDC_ENABLED = saved;
+  }
 });

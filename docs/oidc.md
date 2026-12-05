@@ -82,9 +82,13 @@ Do not disable TLS certificate validation.
 - Invalid configuration fails closed. An identity-provider outage does not
   grant access. Keep a pre-existing, strong local administrator account as
   a break-glass option where operationally required.
-- Before disabling OIDC on a server bootstrapped solely through OIDC, create
-  and verify a local admin account. Never expose the unauthenticated first-run
-  interface during a rollback.
+- Successful OIDC sign-in persists an enrollment flag independently of the
+  welcome screen. Disabling OIDC after enrollment does not reopen the admin API
+  or anonymous local-administrator creation. Create and verify a local admin
+  account before disabling the provider; otherwise the server remains locked
+  until OIDC is restored or the operator performs an authorized offline recovery.
+  Do not remove the enrollment flag to recover access. A deliberate authenticated
+  factory reset is a separate operation.
 - This is admin authentication, not an access-control layer for the player,
   UPnP, Sonos, Loxone, Subsonic or other LAN-facing protocols. Keep the
   backend port restricted to trusted networks and terminate HTTPS at a

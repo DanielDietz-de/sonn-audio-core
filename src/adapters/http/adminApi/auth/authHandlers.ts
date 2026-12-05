@@ -15,7 +15,7 @@ import {
   readMiniserverBaseUrlFromConfig,
 } from '@/adapters/http/adminApi/auth/miniserverAuthClient';
 import { MiniserverAuthError } from '@/adapters/http/adminApi/auth/types';
-import { hasAdminUser, rememberLoxoneUser, saveUser, verifyUser } from '@/application/auth/localUsers';
+import { hasAdminUser, hasCompletedOidcEnrollment, rememberLoxoneUser, saveUser, verifyUser } from '@/application/auth/localUsers';
 
 /** Same constraint the users API applies — the name travels in URLs/Subsonic queries. */
 const USERNAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
@@ -68,9 +68,10 @@ async function handleAuthSetup(
   res: ServerResponse,
   deps: AuthHandlerDeps,
 ): Promise<void> {
-  // An enabled OIDC provider owns first-run authentication. Do not let an
-  // anonymous visitor create a local administrator while SSO is configured.
-  if (isOidcEnabled() || hasAdminUser(deps.configPort)) {
+  // OIDC owns initial authentication. Once enrolled, the durable gate remains
+  // closed even if the provider is disabled; local recovery requires an existing
+  // admin or an explicit offline operator action, never an anonymous setup call.
+  if (isOidcEnabled() || hasCompletedOidcEnrollment(deps.configPort) || hasAdminUser(deps.configPort)) {
     deps.sendJson(res, 409, { error: 'already-set-up' });
     return;
   }

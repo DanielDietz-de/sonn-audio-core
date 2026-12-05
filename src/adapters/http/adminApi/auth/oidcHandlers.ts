@@ -112,9 +112,13 @@ export function buildOidcRoutes(
             fail(res, 'denied');
             return;
           }
-          if (!deps.configPort.getConfig().system.audioserver.setupComplete) {
+          const server = deps.configPort.getConfig().system.audioserver;
+          if (!server.setupComplete || !server.oidcEnrollmentComplete) {
+            // Persist enrollment before issuing a session. The security boundary is
+            // separate from the legacy welcome flag and survives provider disablement.
             await deps.configPort.updateConfig((config) => {
               config.system.audioserver.setupComplete = true;
+              config.system.audioserver.oidcEnrollmentComplete = true;
             });
           }
           // Rotate the preceding session. OIDC sessions are short-lived and memory-only.

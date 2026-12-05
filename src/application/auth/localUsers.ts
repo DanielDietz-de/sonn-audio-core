@@ -60,14 +60,20 @@ export function hasAdminUser(config: ConfigPort): boolean {
   return accounts(config).some((user) => user.admin === true);
 }
 
+/** Read the persistent OIDC enrollment boundary, independently of environment settings. */
+export function hasCompletedOidcEnrollment(config: ConfigPort): boolean {
+  return config.getConfig().system?.audioserver?.oidcEnrollmentComplete === true;
+}
+
 /**
  * Whether the admin UI asks for a login. Always once an admin account exists here. A server
  * connected to a Miniserver asks too, before any account exists: its Loxone users log in with
  * their Miniserver credentials. Without that, a paired server with no admin account stood open
- * to anyone on the network (#443). OIDC also requires authentication before any local administrator exists.
+ * to anyone on the network (#443). OIDC requires authentication before any local administrator
+ * exists and remains fail-closed after enrollment even if its provider is later disabled.
  */
 export function isAdminLoginRequired(config: ConfigPort): boolean {
-  if (isOidcEnabled() || hasAdminUser(config)) return true;
+  if (isOidcEnabled() || hasCompletedOidcEnrollment(config) || hasAdminUser(config)) return true;
   const audioserver = config.getConfig().system?.audioserver;
   return audioserver?.paired === true && audioserver?.loxoneEnabled === true;
 }

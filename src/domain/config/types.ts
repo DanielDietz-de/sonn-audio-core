@@ -137,6 +137,12 @@ export interface AudioserverConfig {
    */
   setupComplete?: boolean;
   /**
+   * Durable authentication boundary set by a successful native OIDC sign-in.
+   * Unlike the welcome-screen flag, this is never writable through ordinary setup
+   * settings. Disabling the identity provider must not reopen an enrolled server.
+   */
+  oidcEnrollmentComplete?: boolean;
+  /**
    * Opt-in for the local player layer when Loxone is not connected. Absent = treat
    * as enabled if any zones already exist, off otherwise — so a fresh box is a pure
    * content/access server (DLNA/Subsonic) until players are turned on. Ignored when
