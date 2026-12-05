@@ -4,6 +4,12 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
 
+# Cancel only superseded initial commit-lint runs from branches in this fork.
+# External-fork PRs and every retry retain independent evidence.
+concurrency:
+  group: ci-lifecycle-6afdd3d5a5b90ed7-${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.base.repo.full_name == github.repository && github.run_attempt == 1 }}
+
 jobs:
   commitlint:
     runs-on: ubuntu-latest
