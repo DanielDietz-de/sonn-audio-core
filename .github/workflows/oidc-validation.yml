@@ -13,14 +13,14 @@ jobs:
       - name: Checkout exact core candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 3bd45d9c10f7c27566bbb7bf505f8448b2fd1226
+          ref: 8bfdb227d797f962ecc07b5ec8ac96722869ce46
           path: core
           persist-credentials: false
       - name: Checkout exact admin UI candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: DanielDietz-de/sonn-audio-adminui
-          ref: 1cf4dfd2928445e616852dfe27e4e0999a124f3d
+          ref: 2133c3612a9704b254025c086f1695ac58f4174d
           path: core/data/module_code/adminui
           persist-credentials: false
       - name: Set up Node
@@ -31,8 +31,8 @@ jobs:
         run: npm install -g npm@11.8.0
       - name: Verify source revisions
         run: |
-          test "$(git -C core rev-parse HEAD)" = 3bd45d9c10f7c27566bbb7bf505f8448b2fd1226
-          test "$(git -C core/data/module_code/adminui rev-parse HEAD)" = 1cf4dfd2928445e616852dfe27e4e0999a124f3d
+          test "$(git -C core rev-parse HEAD)" = 8bfdb227d797f962ecc07b5ec8ac96722869ce46
+          test "$(git -C core/data/module_code/adminui rev-parse HEAD)" = 2133c3612a9704b254025c086f1695ac58f4174d
       - name: Install core dependencies
         working-directory: core
         run: npm ci
@@ -41,6 +41,7 @@ jobs:
         run: |
           npm run lint
           npm test
+          npm audit
       - name: Admin UI dependencies and qualification
         working-directory: core/data/module_code/adminui
         run: |
@@ -48,6 +49,12 @@ jobs:
           npm run typecheck
           npm run audit:ui:strict
           npm run build
+          npm audit
+          npx playwright install --with-deps chromium
+          npm run test:oidc
+      - name: OIDC documentation gate
+        working-directory: core
+        run: npm run audit:oidc-docs -- --with-admin-ui
       - name: Integrated build
         working-directory: core
         env:
