@@ -13,14 +13,14 @@ jobs:
       - name: Checkout exact core candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: d6ca02ce75259b36c69db3d47b6b312d5b6060ea
+          ref: c3a6eac68bdab52405ff8f9ecb7be4ddcc644e7b
           path: core
           persist-credentials: false
       - name: Checkout exact admin UI candidate
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: DanielDietz-de/sonn-audio-adminui
-          ref: fb0bb73353181ef2ad83df80b13c2476a51171f6
+          ref: 146edf0e471b03ebb07d89d7c4107986769be70c
           path: core/data/module_code/adminui
           persist-credentials: false
       - name: Set up Node
@@ -31,8 +31,8 @@ jobs:
         run: npm install -g npm@11.8.0
       - name: Verify source revisions
         run: |
-          test "$(git -C core rev-parse HEAD)" = d6ca02ce75259b36c69db3d47b6b312d5b6060ea
-          test "$(git -C core/data/module_code/adminui rev-parse HEAD)" = fb0bb73353181ef2ad83df80b13c2476a51171f6
+          test "$(git -C core rev-parse HEAD)" = c3a6eac68bdab52405ff8f9ecb7be4ddcc644e7b
+          test "$(git -C core/data/module_code/adminui rev-parse HEAD)" = 146edf0e471b03ebb07d89d7c4107986769be70c
       - name: Install core dependencies
         working-directory: core
         run: npm ci
