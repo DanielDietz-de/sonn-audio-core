@@ -17,7 +17,7 @@ const log = createLogger('Alerts', 'Duration');
  * is fed from here, so the new clip was cut off mid-way. Size and mtime change
  * whenever the bytes do, so a replaced file simply misses the cache.
  */
-const durationCache = new Map<string, number>();
+const durationCache = new Map<string, { identity: string; seconds: number }>();
 
 /** Bounded so replacing a clip repeatedly cannot grow the map without end. */
 const CACHE_LIMIT = 200;
@@ -28,21 +28,24 @@ const CACHE_LIMIT = 200;
  */
 async function cacheKey(absPath: string): Promise<string | null> {
   try {
-    const info = await stat(absPath);
-    return `${absPath}:${info.size}:${info.mtimeMs}`;
+    const info = await stat(absPath, { bigint: true });
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
   } catch {
     return null;
   }
 }
 
-function remember(key: string, seconds: number): void {
+function remember(absPath: string, identity: string, seconds: number): void {
+  // Retain only the latest observation per path; a rapid A -> B -> A replacement
+  // must not resurrect the first cached measurement on a coarse-clock filesystem.
+  durationCache.delete(absPath);
   if (durationCache.size >= CACHE_LIMIT) {
     const oldest = durationCache.keys().next().value;
     if (oldest !== undefined) {
       durationCache.delete(oldest);
     }
   }
-  durationCache.set(key, seconds);
+  durationCache.set(absPath, { identity, seconds });
 }
 
 /**
@@ -63,15 +66,17 @@ function remember(key: string, seconds: number): void {
 export async function probeAlertDurationSeconds(absPath: string): Promise<number | undefined> {
   const key = await cacheKey(absPath);
   if (key !== null) {
-    const cached = durationCache.get(key);
-    if (cached !== undefined) {
-      return cached;
+    const cached = durationCache.get(absPath);
+    if (cached?.identity === key) {
+      return cached.seconds;
     }
+    durationCache.delete(absPath);
   }
   const seconds = await decode(absPath);
   if (typeof seconds === 'number' && seconds > 0) {
     if (key !== null) {
-      remember(key, seconds);
+      // Avoid caching an answer if the file changed during the asynchronous probe.
+      if ((await cacheKey(absPath)) === key) remember(absPath, key, seconds);
     }
     log.debug('alert duration probed', { path: absPath, durationSec: seconds });
     return seconds;
