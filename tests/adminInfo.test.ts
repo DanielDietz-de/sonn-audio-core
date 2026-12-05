@@ -1,3 +1,6 @@
+/**
+ * @file Administration capability disclosure and public-route regression tests.
+ */
 import assert from 'node:assert/strict';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { test } from './testHarness';

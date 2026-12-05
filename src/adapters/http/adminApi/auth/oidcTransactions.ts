@@ -1,3 +1,8 @@
+/**
+ * @file Browser-bound OIDC transaction store.
+ * Bounds memory usage, expires pending transactions, prevents replay and isolates browser attempts.
+ * PKCE verifiers, nonce and state remain process-local and are discarded on consumption or restart.
+ */
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { randomNonce, randomPKCECodeVerifier, randomState } from 'openid-client';
 
@@ -5,6 +10,7 @@ export const OIDC_TRANSACTION_COOKIE = '__Host-sonn_oidc_transaction';
 const TRANSACTION_TTL_MS = 5 * 60 * 1000;
 const MAX_TRANSACTIONS = 256;
 
+/** Server-only transient authorization state; never log or persist these values. */
 export interface OidcTransaction {
   state: string;
   nonce: string;
@@ -17,6 +23,11 @@ export interface OidcTransaction {
 export class OidcTransactions {
   private readonly pending = new Map<string, OidcTransaction>();
 
+  /**
+   * Allocate an independent login attempt after pruning expired state.
+   * @param now Current epoch milliseconds; injectable for expiry tests.
+   * @returns Fresh transaction, or null if the bounded store is full.
+   */
   public begin(now = Date.now()): OidcTransaction | null {
     for (const [state, transaction] of this.pending) {
       if (transaction.expiresAt <= now) this.pending.delete(state);
@@ -33,6 +44,13 @@ export class OidcTransactions {
     return transaction;
   }
 
+  /**
+   * Atomically consume an unexpired attempt bound to the initiating browser.
+   * @param state Returned authorization state.
+   * @param browserSecret Host-only cookie value, compared in constant time.
+   * @param now Current epoch milliseconds.
+   * @returns The single-use transaction or null for expiry, replay or a foreign browser.
+   */
   public consume(state: string, browserSecret: string, now = Date.now()): OidcTransaction | null {
     const transaction = this.pending.get(state);
     if (!transaction) return null;
@@ -48,7 +66,11 @@ export class OidcTransactions {
   }
 }
 
-/** Host-only cookie prevents sibling subdomains from injecting a login binding. */
+/**
+ * Serialize the short-lived host-only transaction cookie or its deletion.
+ * The Secure, HttpOnly, SameSite=Lax attributes permit the top-level provider callback
+ * without letting a sibling domain inject a browser binding.
+ */
 export function oidcTransactionCookie(secret: string, clear = false): string {
   return [
     OIDC_TRANSACTION_COOKIE + '=' + encodeURIComponent(secret),

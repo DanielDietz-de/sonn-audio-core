@@ -1,13 +1,25 @@
+/**
+ * @file OIDC relying-party protocol adapter.
+ * Delegates protocol and cryptographic verification to openid-client and maps only verified claims.
+ * No provider tokens are persisted, exposed to the UI or converted into local password accounts.
+ */
 import * as oidc from 'openid-client';
 import type { OidcSettings } from '@/config/oidc';
 import type { OidcTransaction } from '@/adapters/http/adminApi/auth/oidcTransactions';
 
+/** Authorized identity from a verified ID token; not a local password account. */
 export interface OidcIdentity {
   subject: string;
   username: string;
 }
 
-/** Authorize only an exact group in a verified ID token; never trust email or proxy headers. */
+/**
+ * Map already validated claims to an administrator identity.
+ * @param claims Verified ID-token claims from the configured issuer.
+ * @param settings Exact issuer and administrator group policy.
+ * @returns Stable subject and display name, or null when authorization fails.
+ * Never grant access based on email, partial group matches or proxy headers.
+ */
 export function authorizedIdentity(claims: Record<string, unknown> | undefined, settings: OidcSettings): OidcIdentity | null {
   if (!claims || claims.iss !== settings.issuer || typeof claims.sub !== 'string' || !claims.sub) {
     return null;
@@ -20,8 +32,11 @@ export function authorizedIdentity(claims: Record<string, unknown> | undefined, 
   return { subject: claims.sub, username };
 }
 
+/** Injectable boundary for the OIDC authorization-code protocol. */
 export interface OidcClient {
+  /** Build the authorization redirect using the server-side transaction. */
   authorizationUrl(transaction: OidcTransaction): Promise<URL>;
+  /** Exchange the callback code and authorize the cryptographically verified identity. */
   authenticate(callback: URL, transaction: OidcTransaction): Promise<OidcIdentity | null>;
 }
 
@@ -29,11 +44,13 @@ export interface OidcClient {
 export class DiscoveryOidcClient implements OidcClient {
   private configuration?: Promise<oidc.Configuration>;
 
+  /** Construct the client with validated settings and optional test-only HTTP transport. */
   constructor(
     private readonly settings: OidcSettings,
     private readonly fetch?: oidc.CustomFetch,
   ) {}
 
+  /** Cache discovery per process; clear a failed discovery so later logins can recover. */
   private discover(): Promise<oidc.Configuration> {
     if (!this.configuration) {
       const settings = this.settings;
@@ -52,6 +69,7 @@ export class DiscoveryOidcClient implements OidcClient {
     return this.configuration;
   }
 
+  /** Bind the authorization request to the callback, state, nonce and S256 PKCE challenge. */
   public async authorizationUrl(transaction: OidcTransaction): Promise<URL> {
     const configuration = await this.discover();
     return oidc.buildAuthorizationUrl(configuration, {
@@ -66,6 +84,11 @@ export class DiscoveryOidcClient implements OidcClient {
     });
   }
 
+  /**
+   * Exchange one authorization code and validate issuer, audience, signature, expiry, state and nonce.
+   * @returns Authorized identity or null for a verified but unauthorized account.
+   * @throws On protocol, validation or provider failure. Provider tokens never leave this boundary.
+   */
   public async authenticate(callback: URL, transaction: OidcTransaction): Promise<OidcIdentity | null> {
     const configuration = await this.discover();
     const tokens = await oidc.authorizationCodeGrant(configuration, callback, {

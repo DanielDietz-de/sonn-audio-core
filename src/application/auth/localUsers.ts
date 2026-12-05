@@ -1,3 +1,7 @@
+/**
+ * @file Local administrator and Loxone account management.
+ * Native OIDC identities remain session-only and are not local password accounts.
+ */
 import { timingSafeEqual } from 'node:crypto';
 import { isOidcEnabled } from '@/config/oidc';
 import type { ConfigPort } from '@/ports/ConfigPort';
@@ -60,7 +64,7 @@ export function hasAdminUser(config: ConfigPort): boolean {
  * Whether the admin UI asks for a login. Always once an admin account exists here. A server
  * connected to a Miniserver asks too, before any account exists: its Loxone users log in with
  * their Miniserver credentials. Without that, a paired server with no admin account stood open
- * to anyone on the network (#443).
+ * to anyone on the network (#443). OIDC also requires authentication before any local administrator exists.
  */
 export function isAdminLoginRequired(config: ConfigPort): boolean {
   if (isOidcEnabled() || hasAdminUser(config)) return true;

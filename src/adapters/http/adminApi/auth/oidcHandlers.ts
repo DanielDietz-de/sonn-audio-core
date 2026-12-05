@@ -1,3 +1,8 @@
+/**
+ * @file Native OIDC admin HTTP routes.
+ * Owns browser redirects, safe error responses, first-run completion and application-session rotation.
+ * Protocol validation and transient transaction management are separate, independently tested modules.
+ */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { OidcSettings } from '@/config/oidc';
 import type { ConfigPort } from '@/ports/ConfigPort';
@@ -7,6 +12,7 @@ import { DiscoveryOidcClient, type OidcClient } from '@/adapters/http/adminApi/a
 import { OIDC_TRANSACTION_COOKIE, OidcTransactions, oidcTransactionCookie } from '@/adapters/http/adminApi/auth/oidcTransactions';
 import type { Route } from '@/adapters/http/adminApi/routeTypes';
 
+/** Dependencies supplied by the existing admin API; no access to provider credentials in the UI. */
 type OidcHandlerDeps = {
   configPort: ConfigPort;
   sessionStore: AdminSessionStore;
@@ -14,11 +20,13 @@ type OidcHandlerDeps = {
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
 };
 
+/** Prevent caching or forwarding the callback URL and its transient authorization code. */
 function noCache(res: ServerResponse): void {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('Referrer-Policy', 'no-referrer');
 }
 
+/** Complete a browser navigation with HTTP 303 and no response body. */
 function redirect(res: ServerResponse, destination: string): void {
   res.statusCode = 303;
   res.setHeader('Location', destination);
@@ -27,6 +35,7 @@ function redirect(res: ServerResponse, destination: string): void {
 
 type OidcError = 'busy' | 'unavailable' | 'invalid-transaction' | 'denied' | 'failed';
 
+/** Return only an allowlisted error code to the same-origin admin UI. */
 function fail(res: ServerResponse, code: OidcError): void {
   // Fixed destinations and a small set of public error codes; no provider error details.
   redirect(res, '/admin/?oidc_error=' + code);
@@ -40,6 +49,14 @@ export function oidcCallbackUrl(rawUrl: string, redirectUri: string): URL {
   return callback;
 }
 
+/**
+ * Register the two pre-authentication browser routes for an enabled, validated OIDC client.
+ * @param deps Existing configuration, session store, and safe application logger.
+ * @param settings Validated provider configuration and authorization policy.
+ * @param client Protocol adapter (injectable for tests).
+ * @param transactions Bounded process-local transaction store.
+ * @returns Login and callback routes; both refuse to create a session unless validation succeeds.
+ */
 export function buildOidcRoutes(
   deps: OidcHandlerDeps,
   settings: OidcSettings,
@@ -50,6 +67,7 @@ export function buildOidcRoutes(
     {
       method: 'GET',
       pattern: /^\/auth\/oidc\/login$/,
+      /** Initiate an authorization attempt without exposing the verifier or provider credentials. */
       handler: async (_req, res) => {
         noCache(res);
         const transaction = transactions.begin();
@@ -71,6 +89,7 @@ export function buildOidcRoutes(
     {
       method: 'GET',
       pattern: /^\/auth\/oidc\/callback$/,
+      /** Validate and consume the callback before committing first-run state or a session. */
       handler: async (req: IncomingMessage, res: ServerResponse) => {
         noCache(res);
         const callback = oidcCallbackUrl(req.url ?? '', settings.redirectUri);

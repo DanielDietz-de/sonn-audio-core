@@ -1,3 +1,8 @@
+/**
+ * @file OIDC deployment configuration.
+ * Validates opt-in, endpoint identity, administrator policy and session bounds.
+ * Secrets belong to the deployment environment, not the application configuration or repository.
+ */
 import { readFileSync } from 'node:fs';
 
 /** Deployment-owned settings. No identity-provider secrets are written to application config. */
@@ -12,16 +17,19 @@ export interface OidcSettings {
   sessionSeconds: number;
 }
 
+/** Report the explicit OIDC opt-in without reading a secret file. */
 export function isOidcEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.SONN_OIDC_ENABLED === 'true';
 }
 
+/** Return a non-empty deployment setting; name the missing setting, never its value. */
 function required(env: NodeJS.ProcessEnv, name: string): string {
   const value = env[name]?.trim();
   if (!value) throw new Error('Missing OIDC setting: ' + name);
   return value;
 }
 
+/** Parse an absolute HTTPS endpoint without embedded credentials or URL parameters. */
 function httpsUrl(value: string, name: string): URL {
   let url: URL;
   try {
@@ -35,7 +43,13 @@ function httpsUrl(value: string, name: string): URL {
   return url;
 }
 
-/** Fail closed at startup rather than silently reverting to unauthenticated first-run mode. */
+/**
+ * Load and validate the confidential client settings at startup.
+ *
+ * @param env Deployment environment, injectable for deterministic configuration tests.
+ * @returns Validated settings, or null when the operator explicitly leaves OIDC disabled.
+ * @throws On invalid settings or an unreadable secret; never fall back to an open admin API.
+ */
 export function readOidcSettings(env: NodeJS.ProcessEnv = process.env): OidcSettings | null {
   if (env.SONN_OIDC_ENABLED && !['true', 'false'].includes(env.SONN_OIDC_ENABLED)) {
     throw new Error('SONN_OIDC_ENABLED must be true or false');

@@ -1,3 +1,7 @@
+/**
+ * @file HTTP callback and session lifecycle tests, including anonymous first-run denial.
+ * Uses synthetic identities and test fixtures only; no real provider or network credentials.
+ */
 import assert from 'node:assert/strict';
 import { mkdtempSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,6 +12,8 @@ import { AdminSessionStore, isPublicAdminApiRoute } from '../src/adapters/http/a
 import { buildAuthRoutes } from '../src/adapters/http/adminApi/auth/authHandlers';
 import { buildOidcRoutes } from '../src/adapters/http/adminApi/auth/oidcHandlers';
 import { readOidcSettings } from '../src/config/oidc';
+import { isOidcRequestAllowed } from '../src/adapters/http/adminApi/auth/oidcRequestPolicy';
+import { AUTH_COOKIE_NAME, OIDC_AUTH_COOKIE_NAME } from '../src/adapters/http/adminApi/auth/types';
 import { isAdminLoginRequired } from '../src/application/auth/localUsers';
 import type { AudioServerConfig } from '../src/domain/config/types';
 import type { ConfigPort } from '../src/ports/ConfigPort';
@@ -22,6 +28,7 @@ const env = {
 };
 const settings = readOidcSettings(env)!;
 
+/** Build an in-memory first-run configuration without touching a real installation. */
 function configFixture() {
   const config = {
     system: { audioserver: { setupComplete: false, paired: false, loxoneEnabled: false }, users: [] },
@@ -33,17 +40,21 @@ function configFixture() {
   return { config, configPort };
 }
 
+/** Construct the minimal incoming request required by the route and session tests. */
 function request(url: string, cookie?: string, authorization?: string): IncomingMessage {
   return { url, headers: { cookie, authorization }, socket: {} } as unknown as IncomingMessage;
 }
 
+/** Capture response headers and status without binding a network port. */
 function response() {
   const headers = new Map<string, unknown>();
   const raw = {
     statusCode: 0,
+    /** Capture one response header for assertions. */
     setHeader(name: string, value: unknown) {
       headers.set(name.toLowerCase(), value);
     },
+    /** Complete the synthetic response without opening a socket. */
     end() {},
   };
   return { raw, headers, res: raw as unknown as ServerResponse };
@@ -56,7 +67,14 @@ test('OIDC sessions are Secure, cookie-only, memory-resident and revocable', () 
     const store = new AdminSessionStore(path);
     const session = store.create('test-admin', { oidcSubject: 'subject', ttlMs: 300000 });
     const cookie = store.buildCookie(request('/admin/api/auth/me'), session);
-    assert.ok(cookie.includes('Secure'));
+    assert.ok(cookie.startsWith(OIDC_AUTH_COOKIE_NAME + '='));
+    assert.ok(cookie.includes('Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age='));
+    assert.equal(store.getFromRequest(request('/admin/api/auth/me', AUTH_COOKIE_NAME + '=' + session.id)), null);
+    assert.ok(
+      store
+        .buildExpiredCookies(request('/admin/api/auth/logout'))
+        .some((value) => value.startsWith(OIDC_AUTH_COOKIE_NAME + '=') && value.endsWith('Max-Age=0')),
+    );
     const req = request('/admin/api/auth/me', cookie.split(';')[0]);
     assert.deepEqual(store.getFromRequest(req), session);
     assert.equal(store.getFromRequest(request('/admin/api/auth/me', undefined, 'Bearer ' + session.id)), null);
@@ -108,10 +126,22 @@ test('OIDC callback rejects an unrelated browser and replay and completes author
   try {
     const { config, configPort } = configFixture();
     const sessionStore = new AdminSessionStore(join(dir, 'sessions.json'));
-    const routes = buildOidcRoutes({ configPort, sessionStore, log: { warn() {} } as never, sendJson() {} }, settings, {
-      authorizationUrl: async (tx) => new URL('https://idp.example.test/authorize?state=' + tx.state),
-      authenticate: async () => ({ subject: 'verified-subject', username: 'test-admin' }),
-    });
+    const routes = buildOidcRoutes(
+      {
+        configPort,
+        sessionStore,
+        log: {
+          /** Discard synthetic diagnostic messages. */
+          warn() {},
+        } as never,
+        /** Ignore unused JSON responses in the redirect-only fixture. */ sendJson() {},
+      },
+      settings,
+      {
+        authorizationUrl: async (tx) => new URL('https://idp.example.test/authorize?state=' + tx.state),
+        authenticate: async () => ({ subject: 'verified-subject', username: 'test-admin' }),
+      },
+    );
     const login = routes.find((route) => route.pattern.test('/auth/oidc/login'))!;
     const callback = routes.find((route) => route.pattern.test('/auth/oidc/callback'))!;
     const first = response();
@@ -137,4 +167,33 @@ test('OIDC callback rejects an unrelated browser and replay and completes author
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('OIDC admin mutations reject sibling domains and missing browser origin evidence', () => {
+  const cookie = OIDC_AUTH_COOKIE_NAME + '=test-session';
+  const base = request('/admin/api/auth/logout', cookie);
+  assert.equal(isOidcRequestAllowed(base, 'GET', env), true);
+  assert.equal(isOidcRequestAllowed(base, 'POST', env), false);
+  assert.equal(
+    isOidcRequestAllowed({ ...base, headers: { cookie, origin: 'https://other.example.test' } } as IncomingMessage, 'POST', env),
+    false,
+  );
+  assert.equal(
+    isOidcRequestAllowed({ ...base, headers: { cookie, origin: 'https://audio.example.test:8443' } } as IncomingMessage, 'POST', env),
+    false,
+  );
+  assert.equal(
+    isOidcRequestAllowed({ ...base, headers: { cookie, origin: 'https://audio.example.test' } } as IncomingMessage, 'POST', env),
+    true,
+  );
+  assert.equal(
+    isOidcRequestAllowed({ ...base, headers: { cookie, 'sec-fetch-site': 'same-site' } } as IncomingMessage, 'POST', env),
+    false,
+  );
+  assert.equal(
+    isOidcRequestAllowed({ ...base, headers: { cookie, 'sec-fetch-site': 'same-origin' } } as IncomingMessage, 'POST', env),
+    true,
+  );
+  assert.equal(isOidcRequestAllowed(request('/admin/api/auth/logout', AUTH_COOKIE_NAME + '=local'), 'POST', env), true);
+  assert.equal(isOidcRequestAllowed(base, 'POST', { SONN_OIDC_ENABLED: 'false' }), true);
 });

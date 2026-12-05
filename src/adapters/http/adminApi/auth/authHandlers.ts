@@ -1,3 +1,8 @@
+/**
+ * @file Administration authentication routes.
+ * Preserves legacy local and Loxone sign-in and delegates OIDC to the dedicated protocol adapter.
+ * Anonymous first-run setup is disabled when OIDC is configured.
+ */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { isOidcEnabled, readOidcSettings } from '@/config/oidc';
 import { buildOidcRoutes } from '@/adapters/http/adminApi/auth/oidcHandlers';
@@ -25,6 +30,7 @@ export type AuthHandlerDeps = {
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
 };
 
+/** Register existing local/Loxone authentication plus opt-in native OIDC routes. */
 export function buildAuthRoutes(deps: AuthHandlerDeps): Route[] {
   const oidc = readOidcSettings();
   return [
@@ -56,6 +62,7 @@ export function buildAuthRoutes(deps: AuthHandlerDeps): Route[] {
 // (see isPublicAdminApiRoute) but self-guarding — it refuses once an admin exists,
 // so it can only ever bootstrap the very first account. Logs the new admin straight
 // in so the welcome screen lands in the shell without a separate login round-trip.
+/** Bootstrap the first local administrator only when no configured OIDC provider owns setup. */
 async function handleAuthSetup(
   req: IncomingMessage,
   res: ServerResponse,
@@ -99,6 +106,7 @@ async function handleAuthSetup(
   });
 }
 
+/** Authenticate an existing local or Loxone administrator and issue a legacy session. */
 async function handleAuthLogin(
   req: IncomingMessage,
   res: ServerResponse,
@@ -213,6 +221,7 @@ async function handleAuthLogin(
   }
 }
 
+/** Return the current authenticated administrator's identity and session lifetime. */
 async function handleAuthMe(
   req: IncomingMessage,
   res: ServerResponse,
@@ -226,12 +235,13 @@ async function handleAuthMe(
   deps.sendJson(res, 200, { ok: true, username: session.username, loginAt: session.createdAt, expiresAt: session.expiresAt });
 }
 
+/** Revoke application sessions and clear their browser cookies. */
 async function handleAuthLogout(
   req: IncomingMessage,
   res: ServerResponse,
   deps: AuthHandlerDeps,
 ): Promise<void> {
   deps.sessionStore.clearFromRequest(req);
-  res.setHeader('Set-Cookie', deps.sessionStore.buildExpiredCookie(req));
+  res.setHeader('Set-Cookie', deps.sessionStore.buildExpiredCookies(req));
   deps.sendJson(res, 204, {});
 }

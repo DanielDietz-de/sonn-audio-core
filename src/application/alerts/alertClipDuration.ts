@@ -1,3 +1,8 @@
+/**
+ * @file Alert duration probing and bounded file-identity cache.
+ * A replaced clip must be measured again, including rapid A-to-B-to-A replacements.
+ * An asynchronous measurement is cached only if its file identity remains unchanged.
+ */
 import { spawn } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { createLogger } from '@/shared/logging/logger';
@@ -35,6 +40,7 @@ async function cacheKey(absPath: string): Promise<string | null> {
   }
 }
 
+/** Replace the cached observation for one path and retain the configured cache bound. */
 function remember(absPath: string, identity: string, seconds: number): void {
   // Retain only the latest observation per path; a rapid A -> B -> A replacement
   // must not resurrect the first cached measurement on a coarse-clock filesystem.

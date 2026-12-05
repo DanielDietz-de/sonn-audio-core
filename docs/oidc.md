@@ -65,8 +65,10 @@ Do not disable TLS certificate validation.
   openid-client. Login transactions use PKCE S256, state, nonce and a
   short-lived browser-binding cookie. They are bounded, expire in five minutes,
   and are consumed once.
-- OIDC admin sessions are cookie-only, Secure, HttpOnly, SameSite=Lax and
-  memory-resident. Provider tokens are not stored or exposed. A restart
+- OIDC admin sessions use a distinct host-only, cookie-only Secure, HttpOnly,
+  SameSite=Lax cookie with a lifetime matching the session. They are
+  memory-resident. State-changing admin requests carrying this cookie must originate
+  from the registered console origin; sibling-domain and unverified-origin requests are rejected. Provider tokens are not stored or exposed. A restart
   invalidates OIDC sessions. Group membership is checked on every new login;
   changes at the provider take effect for an existing session on expiry or
   sign-out. Local sign-out revokes the application session, not the global
@@ -92,3 +94,25 @@ the group, invalid/expired/replayed login transactions, provider unavailability,
 logout, session expiry, restart, and fallback local authentication. Verify that
 the standalone player and Subsonic service accounts remain unaffected. Use a
 test provider and a fresh browser profile for the end-to-end checks.
+
+### Reproducible development checks
+
+From a Core checkout with installed development dependencies, run:
+
+    npm run audit:oidc-docs
+    npm run lint
+    npm test
+    npm audit
+
+For combined qualification, check out the matching admin UI under
+`data/module_code/adminui`. Install its dependencies, run its typecheck and
+strict design audit, build it, then install Chromium with
+`npx playwright install chromium` and run `npm run test:oidc`. The browser
+regression script uses synthetic HTTP responses and cannot exercise a real account.
+From the Core checkout, `npm run audit:oidc-docs -- --with-admin-ui` also checks
+the UI documentation. Use `BUILD_CHANNEL=dev ADMINUI_SOURCE=local npm run build`
+for a combined development artifact.
+
+A clean dependency audit reports known advisories, not proof that no undiscovered
+security issues exist. Final deployment acceptance still requires the operator's
+interactive sign-in and the authorization and logout checks against the real provider.

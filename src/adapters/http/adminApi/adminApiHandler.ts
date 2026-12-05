@@ -1,3 +1,7 @@
+/**
+ * @file Administration HTTP routing, authentication gates and request dispatch.
+ * OIDC-specific origin validation is applied before public or authenticated route dispatch.
+ */
 import type { AppleMusicAdminPort } from '@/ports/AppleMusicAdminPort';
 import type { AmazonMusicAdminPort } from '@/ports/AmazonMusicAdminPort';
 import type { TidalAdminPort } from '@/ports/TidalAdminPort';
@@ -93,6 +97,7 @@ import {
 } from '@/adapters/http/adminApi/auth/adminSessionStore';
 import { MiniserverAuthClient } from '@/adapters/http/adminApi/auth/miniserverAuthClient';
 import { buildAuthRoutes } from '@/adapters/http/adminApi/auth/authHandlers';
+import { isOidcRequestAllowed } from '@/adapters/http/adminApi/auth/oidcRequestPolicy';
 import { buildAppleMusicRoutes } from '@/adapters/http/adminApi/applemusic/appleMusicHandlers';
 import { buildAmazonMusicRoutes } from '@/adapters/http/adminApi/amazonmusic/amazonMusicHandlers';
 import { buildTidalRoutes } from '@/adapters/http/adminApi/tidal/tidalHandlers';
@@ -483,6 +488,7 @@ export class AdminApiHandler {
     return false;
   }
 
+  /** Authenticate and authorize the normalized admin route before dispatching it. */
   public async handle(
     req: IncomingMessage,
     res: ServerResponse,
@@ -497,6 +503,11 @@ export class AdminApiHandler {
     const method = (req.method ?? 'GET').toUpperCase();
 
     try {
+      // The public logout route and authenticated mutations must reject cross-origin OIDC cookies.
+      if (!isOidcRequestAllowed(req, method)) {
+        sendJson(res, 403, { error: 'invalid-request-origin' });
+        return;
+      }
       // A fresh box stays open just long enough to create the first admin (the setup
       // endpoint is public until one exists). Once one exists, or once the server is
       // connected to a Miniserver, every call needs a session; Miniserver credentials

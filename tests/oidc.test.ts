@@ -1,3 +1,7 @@
+/**
+ * @file OIDC configuration, group policy and browser transaction regression tests.
+ * Uses synthetic identities and test fixtures only; no real provider or network credentials.
+ */
 import assert from 'node:assert/strict';
 import { test } from './testHarness';
 import { readOidcSettings } from '../src/config/oidc';

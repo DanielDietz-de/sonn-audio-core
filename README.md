@@ -35,6 +35,7 @@ The documentation lives on the website — this readme deliberately does not dup
 - [Loxone](https://sonn-audio.github.io/docs/loxone/) — pairing a Miniserver with the built-in Audioserver implementation
 - [Access](https://sonn-audio.github.io/docs/access/) — DLNA, Subsonic, WebDAV, the web player
 - [Troubleshooting](https://sonn-audio.github.io/docs/troubleshooting/)
+- [Optional native OpenID Connect administration](docs/oidc.md)
 
 The one exception is the API: **[INTEGRATING.md](INTEGRATING.md)** in this repository is the public
 API's single source of truth, kept next to the code it describes. The website renders it at

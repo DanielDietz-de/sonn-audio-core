@@ -1,3 +1,6 @@
+/**
+ * @file Core regression suite registration and execution.
+ */
 import { zoneSessionKey } from '../src/ports/types/SessionKey';
 import 'tsconfig-paths/register';
 import './offlineLookups';

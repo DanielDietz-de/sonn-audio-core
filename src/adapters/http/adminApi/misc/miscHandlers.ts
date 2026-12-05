@@ -1,3 +1,7 @@
+/**
+ * @file Administrative status and miscellaneous operations.
+ * Anonymous bootstrap information is intentionally limited to authentication capability flags.
+ */
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -419,7 +423,7 @@ function handleInfo(
   try {
     const cfg = deps.configPort.getConfig();
 
-    // What the Admin UI reads before login, and all it reads.
+    // What the Admin UI reads before login, and all it reads. OIDC exposes capability only.
     const bootstrap = {
       paired: !!cfg.system.audioserver.paired,
       setupComplete: cfg.system.audioserver.setupComplete === true,

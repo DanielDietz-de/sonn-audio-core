@@ -1,15 +1,21 @@
+/**
+ * @file Admin session lifecycle and pre-authentication route policy.
+ * Local sessions retain peer-server compatibility; OIDC sessions are isolated, bounded by expiry
+ * and never restored after restart. Authorization tokens are not provider credentials.
+ */
 import { randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import { isOidcEnabled } from '@/config/oidc';
-import { AUTH_COOKIE_NAME, SESSION_TTL_MS, type AdminServerSession } from '@/adapters/http/adminApi/auth/types';
+import { AUTH_COOKIE_NAME, OIDC_AUTH_COOKIE_NAME, SESSION_TTL_MS, type AdminServerSession } from '@/adapters/http/adminApi/auth/types';
 
 // Sessions live next to the config so they survive a server restart — otherwise
 // every restart would force a re-login. Random 32-byte ids, same trust level as
 // the config file (a LAN admin tool); expired entries are pruned on load.
 const SESSIONS_PATH = path.resolve(process.cwd(), 'data', 'sessions.json');
 
+/** Decode request cookies without interpreting their values as trusted identities. */
 export function parseCookies(req: IncomingMessage): Record<string, string> {
   const raw = req.headers.cookie;
   if (!raw) return {};
@@ -29,7 +35,8 @@ export function parseCookies(req: IncomingMessage): Record<string, string> {
 }
 
 /**
- * The session id, from either the `Authorization: Bearer <id>` header or the auth cookie.
+ * Extract an opaque session identifier from the legacy bearer/query channel or a browser cookie.
+ * Extraction is not authentication; getFromRequest validates expiry and the OIDC cookie binding.
  *
  * The cookie is HttpOnly + SameSite=Lax — secure for same-origin use, but a Lax cookie is not sent
  * on cross-site fetch/XHR, so the admin UI of one audioserver cannot call a peer's /admin/api with
@@ -56,12 +63,15 @@ export function extractSessionId(req: IncomingMessage): string | undefined {
       }
     }
   }
-  return parseCookies(req)[AUTH_COOKIE_NAME];
+  const cookies = parseCookies(req);
+  return cookies[OIDC_AUTH_COOKIE_NAME] || cookies[AUTH_COOKIE_NAME];
 }
 
+/** Store local/peer sessions on disk and keep OIDC sessions in memory only. */
 export class AdminSessionStore {
   private readonly sessions = new Map<string, AdminServerSession>();
 
+  /** Load existing local sessions; a separate path allows isolated session-store tests. */
   constructor(private readonly sessionsPath = SESSIONS_PATH) {
     this.load();
   }
@@ -94,6 +104,7 @@ export class AdminSessionStore {
     }
   }
 
+  /** Revoke expired sessions and persist only the surviving local sessions. */
   public cleanupExpired(now = Date.now()): void {
     let changed = false;
     for (const [id, session] of this.sessions.entries()) {
@@ -105,6 +116,7 @@ export class AdminSessionStore {
     if (changed) this.persist();
   }
 
+  /** Resolve a non-expired session; OIDC sessions require the matching browser cookie. */
   public getFromRequest(req: IncomingMessage): AdminServerSession | null {
     this.cleanupExpired();
     const sessionId = extractSessionId(req);
@@ -113,7 +125,7 @@ export class AdminSessionStore {
     if (!session) return null;
     // OIDC sessions are same-origin, cookie-only. The legacy bearer/query-token
     // mechanism remains available for local accounts and peer-server switching.
-    if (session.oidcSubject && parseCookies(req)[AUTH_COOKIE_NAME] !== sessionId) return null;
+    if (session.oidcSubject && parseCookies(req)[OIDC_AUTH_COOKIE_NAME] !== sessionId) return null;
     if (session.expiresAt <= Date.now()) {
       this.sessions.delete(sessionId);
       this.persist();
@@ -122,6 +134,7 @@ export class AdminSessionStore {
     return session;
   }
 
+  /** Issue a fresh cryptographically random session with the selected lifetime and identity kind. */
   public create(username: string, options: { oidcSubject?: string; ttlMs?: number } = {}): AdminServerSession {
     this.cleanupExpired();
     const now = Date.now();
@@ -137,8 +150,10 @@ export class AdminSessionStore {
     return session;
   }
 
+  /** Revoke the request's bearer and browser sessions without retaining any OIDC identity on disk. */
   public clearFromRequest(req: IncomingMessage): void {
-    const ids = new Set([extractSessionId(req), parseCookies(req)[AUTH_COOKIE_NAME]]);
+    const cookies = parseCookies(req);
+    const ids = new Set([extractSessionId(req), cookies[AUTH_COOKIE_NAME], cookies[OIDC_AUTH_COOKIE_NAME]]);
     let changed = false;
     for (const id of ids) {
       if (id && this.sessions.delete(id)) changed = true;
@@ -146,14 +161,27 @@ export class AdminSessionStore {
     if (changed) this.persist();
   }
 
+  /** Serialize an isolated host-only OIDC cookie or the compatible legacy session cookie. */
   public buildCookie(req: IncomingMessage, session: AdminServerSession): string {
+    if (session.oidcSubject) {
+      const maxAge = Math.max(0, Math.ceil((session.expiresAt - Date.now()) / 1000));
+      return [
+        OIDC_AUTH_COOKIE_NAME + '=' + encodeURIComponent(session.id),
+        'Path=/',
+        'Secure',
+        'HttpOnly',
+        'SameSite=Lax',
+        'Max-Age=' + maxAge,
+      ].join('; ');
+    }
     const parts = [`${AUTH_COOKIE_NAME}=${encodeURIComponent(session.id)}`, 'Path=/admin/api', 'HttpOnly', 'SameSite=Lax'];
-    if (session.oidcSubject || isOidcEnabled() || (req.socket as { encrypted?: boolean }).encrypted) {
+    if (isOidcEnabled() || (req.socket as { encrypted?: boolean }).encrypted) {
       parts.push('Secure');
     }
     return parts.join('; ');
   }
 
+  /** Serialize deletion of the legacy admin session cookie. */
   public buildExpiredCookie(req: IncomingMessage): string {
     const parts = [`${AUTH_COOKIE_NAME}=`, 'Path=/admin/api', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
     if (isOidcEnabled() || (req.socket as { encrypted?: boolean }).encrypted) {
@@ -161,8 +189,17 @@ export class AdminSessionStore {
     }
     return parts.join('; ');
   }
+
+  /** Clear both cookie kinds; a stale OIDC cookie must not shadow a later local login. */
+  public buildExpiredCookies(req: IncomingMessage): string[] {
+    return [
+      this.buildExpiredCookie(req),
+      [OIDC_AUTH_COOKIE_NAME + '=', 'Path=/', 'Secure', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'].join('; '),
+    ];
+  }
 }
 
+/** Enumerate the narrow set of routes that must work before authentication. */
 export function isPublicAdminApiRoute(pathname: string, method: string): boolean {
   if (method === 'OPTIONS') return true;
   if (pathname === '/info' && method === 'GET') return true;

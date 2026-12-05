@@ -1,3 +1,7 @@
+/**
+ * @file Cryptographic and protocol checks using an isolated, in-memory identity provider.
+ * Uses synthetic identities and test fixtures only; no real provider or network credentials.
+ */
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import type { CustomFetch } from 'openid-client';
@@ -20,11 +24,15 @@ const settings: OidcSettings = {
 // A disposable, in-memory test identity provider. No network or real accounts.
 const key = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const unrelatedKey = generateKeyPairSync('rsa', { modulusLength: 2048 });
+/** Create a JSON response matching the test provider's HTTP contract. */
 const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
+/** Encode a JWT test segment without padding. */
 const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
 
+/** Build a disposable signed-token fixture with injectable invalid claims or signature. */
 function fixture(overrides: Record<string, unknown> = {}, invalidSignature = false) {
   const tx = new OidcTransactions().begin()!;
+  /** Emulate discovery, signing keys and the token endpoint without external requests. */
   const fetch: CustomFetch = async (url, options) => {
     switch (new URL(url).pathname) {
       case '/.well-known/openid-configuration':
