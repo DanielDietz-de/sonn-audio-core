@@ -33,6 +33,7 @@ import type { LogLevel } from '@/types/logLevel';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import { hasAdminUser, isAdminLoginRequired } from '@/application/auth/localUsers';
 import { isOidcEnabled } from '@/config/oidc';
+import { areSoftwareUpdatesManaged } from '@/config/managedUpdates';
 import { extractSessionId } from '@/adapters/http/adminApi/auth/adminSessionStore';
 import type { GroupManagerReadPort } from '@/application/groups/groupManager';
 import type { SnapcastCore } from '@/adapters/outputs/snapcast/snapcastCore';
@@ -173,6 +174,20 @@ function webBundleFailureStatus(result: AdminUiUpdateResult): number {
   return result.reason === 'core-too-old' ? 409 : 500;
 }
 
+/**
+ * Reject a live software mutation before reading its request body or starting work.
+ * Version discovery remains available; externally managed builds update as one artifact.
+ */
+function rejectManagedSoftwareUpdate(res: ServerResponse, deps: MiscHandlerDeps): boolean {
+  if (!areSoftwareUpdatesManaged()) return false;
+  deps.sendJson(res, 409, {
+    error: 'managed-updates',
+    message: 'Software updates are managed by this deployment. Install a qualified release artifact instead.',
+  });
+  return true;
+}
+
+/** Register administration operations and apply the deployment's software-update policy. */
 export function buildMiscRoutes(deps: MiscHandlerDeps): Route[] {
   // In-flight gates — captured by handler closures so /adminui/update and
   // /components/update reject overlapping requests with 409.
@@ -220,6 +235,7 @@ export function buildMiscRoutes(deps: MiscHandlerDeps): Route[] {
       method: 'POST',
       pattern: /^\/adminui\/update$/,
       handler: async (req, res) => {
+        if (rejectManagedSoftwareUpdate(res, deps)) return;
         if (adminUiUpdateInFlight) {
           deps.sendJson(res, 409, { error: 'adminui-update-in-progress' });
           return;
@@ -249,6 +265,7 @@ export function buildMiscRoutes(deps: MiscHandlerDeps): Route[] {
       method: 'POST',
       pattern: /^\/player\/update$/,
       handler: async (req, res) => {
+        if (rejectManagedSoftwareUpdate(res, deps)) return;
         if (playerUpdateInFlight) {
           deps.sendJson(res, 409, { error: 'player-update-in-progress' });
           return;
@@ -278,6 +295,7 @@ export function buildMiscRoutes(deps: MiscHandlerDeps): Route[] {
       method: 'POST',
       pattern: /^\/server\/update$/,
       handler: async (req, res) => {
+        if (rejectManagedSoftwareUpdate(res, deps)) return;
         if (serverUpdateInFlight) {
           deps.sendJson(res, 409, { error: 'server-update-in-progress' });
           return;
@@ -314,6 +332,7 @@ export function buildMiscRoutes(deps: MiscHandlerDeps): Route[] {
       method: 'POST',
       pattern: /^\/components\/update$/,
       handler: async (req, res) => {
+        if (rejectManagedSoftwareUpdate(res, deps)) return;
         if (componentPackageUpdateInFlight) {
           deps.sendJson(res, 409, { error: 'component-update-in-progress' });
           return;
@@ -504,6 +523,7 @@ function handleInfo(
       requires: readCoreBundleRequirements(resolve(process.cwd(), 'package.json')),
       sonnClient,
       containerized,
+      managedUpdates: areSoftwareUpdatesManaged(),
       // Whether a server-core update will auto-restart, so the UI can either
       // promise a reboot or tell the user to restart the service manually.
       restartSupervised: containerized || isRestartSupervised(),

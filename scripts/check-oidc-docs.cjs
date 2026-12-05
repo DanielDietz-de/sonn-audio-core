@@ -12,6 +12,7 @@ const root = path.resolve(__dirname, '..');
 const withAdminUi = process.argv.includes('--with-admin-ui');
 const files = [
   'src/config/oidc.ts',
+  'src/config/managedUpdates.ts',
   'src/adapters/http/adminApi/auth/oidcClient.ts',
   'src/adapters/http/adminApi/auth/oidcHandlers.ts',
   'src/adapters/http/adminApi/auth/oidcTransactions.ts',
@@ -48,7 +49,7 @@ const targetFunctions = {
     'handleAuthLogout',
   ],
   'src/adapters/http/adminApi/adminApiHandler.ts': ['handle'],
-  'src/adapters/http/adminApi/misc/miscHandlers.ts': ['handleInfo'],
+  'src/adapters/http/adminApi/misc/miscHandlers.ts': ['handleInfo', 'buildMiscRoutes', 'rejectManagedSoftwareUpdate'],
   'src/application/auth/localUsers.ts': ['hasCompletedOidcEnrollment', 'isAdminLoginRequired'],
   'src/application/alerts/alertClipDuration.ts': ['cacheKey', 'remember', 'probeAlertDurationSeconds'],
   'data/module_code/adminui/src/admin/services/auth.ts': [

@@ -125,3 +125,17 @@ for a combined development artifact.
 A clean dependency audit reports known advisories, not proof that no undiscovered
 security issues exist. Final deployment acceptance still requires the operator's
 interactive sign-in and the authorization and logout checks against the real provider.
+
+
+### Updates on externally managed installations
+
+Until OIDC-compatible bundles are published upstream, the standard built-in update
+mechanism can replace an OIDC-capable console or core with one that does not
+support native sign-in. Set `SONN_MANAGED_UPDATES=true` on deployments that
+install a qualified combined artifact (for example a pinned container image).
+The server then rejects in-place Core, Admin UI, Player and component package
+updates before any installation starts. Version discovery and release links
+remain available, and the console explains that updates are managed externally.
+This policy is optional and independent of OIDC; ordinary installations retain
+their existing update behavior. Update the source and lockfiles, run the complete
+qualification, and replace the image without resetting persistent data.
