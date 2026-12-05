@@ -318,3 +318,92 @@ test('OIDC enrollment survives configuration serialization and a new process-loc
     else process.env.SONN_OIDC_ENABLED = saved;
   }
 });
+
+test('OIDC retries durable enrollment after a configuration write fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sonn-oidc-enrollment-write-'));
+  let serialized: string | undefined;
+  let failWrites = false;
+  let writeAttempts = 0;
+  const storage: StoragePort = {
+    /** Read the last durable snapshot, never the repository's mutable object. */
+    async readJson<T>(_path: string, fallback: T): Promise<T> {
+      return serialized === undefined ? fallback : (JSON.parse(serialized) as T);
+    },
+    /** Simulate a storage error without changing the last durable snapshot. */
+    async writeJson(_path: string, data: unknown): Promise<void> {
+      writeAttempts++;
+      if (failWrites) throw new Error('test storage unavailable');
+      serialized = JSON.stringify(data);
+    },
+    /** The isolated repository uses just one configuration document. */
+    async list(): Promise<string[]> {
+      return [];
+    },
+    /** Remove the synthetic durable snapshot. */
+    async remove(): Promise<void> {
+      serialized = undefined;
+    },
+  };
+  try {
+    const configPort = new ConfigAdapter(new ConfigRepository(storage));
+    await configPort.load();
+    const sessionStore = new AdminSessionStore(join(dir, 'sessions.json'));
+    const routes = buildOidcRoutes(
+      {
+        configPort,
+        sessionStore,
+        log: {
+          /** Discard expected diagnostic warnings from the failing callback. */
+          warn() {},
+        } as never,
+        /** Unused in this redirect-only test. */
+        sendJson() {},
+      },
+      settings,
+      {
+        authorizationUrl: async (tx) => new URL('https://idp.example.test/authorize?state=' + tx.state),
+        authenticate: async () => ({ subject: 'verified-subject', username: 'test-admin' }),
+      },
+    );
+    const login = routes.find((route) => route.pattern.test('/auth/oidc/login'))!;
+    const callback = routes.find((route) => route.pattern.test('/auth/oidc/callback'))!;
+    /** Execute a fresh synthetic browser transaction using the actual route handlers. */
+    async function attempt() {
+      const first = response();
+      await login.handler(request('/auth/oidc/login'), first.res, [] as unknown as RegExpMatchArray, '/auth/oidc/login');
+      const state = new URL(String(first.headers.get('location'))).searchParams.get('state');
+      const cookie = String(first.headers.get('set-cookie')).split(';')[0];
+      const result = response();
+      await callback.handler(
+        request('/admin/api/auth/oidc/callback?code=example&state=' + state, cookie),
+        result.res,
+        [] as unknown as RegExpMatchArray,
+        '/auth/oidc/callback',
+      );
+      return result;
+    }
+    failWrites = true;
+    const rejected = await attempt();
+    assert.equal(rejected.headers.get('location'), '/admin/?oidc_error=failed');
+    assert.ok(!String(rejected.headers.get('set-cookie')).includes(OIDC_AUTH_COOKIE_NAME));
+    assert.equal(configPort.getConfig().system.audioserver.oidcEnrollmentComplete, true, 'repository retains failed in-memory mutation');
+    assert.notEqual(JSON.parse(serialized!).system.audioserver.oidcEnrollmentComplete, true);
+    const previousAttempts = writeAttempts;
+    // A second failed write must also refuse a session despite the in-memory flag.
+    const rejectedAgain = await attempt();
+    assert.equal(rejectedAgain.headers.get('location'), '/admin/?oidc_error=failed');
+    assert.ok(!String(rejectedAgain.headers.get('set-cookie')).includes(OIDC_AUTH_COOKIE_NAME));
+    assert.equal(writeAttempts, previousAttempts + 1);
+    failWrites = false;
+    const recovered = await attempt();
+    assert.equal(recovered.headers.get('location'), '/admin/');
+    assert.ok(String(recovered.headers.get('set-cookie')).includes(OIDC_AUTH_COOKIE_NAME));
+    assert.equal(writeAttempts, previousAttempts + 2);
+    const restarted = new ConfigAdapter(new ConfigRepository(storage));
+    await restarted.load();
+    assert.equal(restarted.getConfig().system.audioserver.oidcEnrollmentComplete, true);
+    assert.equal(isAdminLoginRequired(restarted), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

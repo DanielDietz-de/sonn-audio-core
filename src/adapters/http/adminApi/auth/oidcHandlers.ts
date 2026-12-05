@@ -112,15 +112,14 @@ export function buildOidcRoutes(
             fail(res, 'denied');
             return;
           }
-          const server = deps.configPort.getConfig().system.audioserver;
-          if (!server.setupComplete || !server.oidcEnrollmentComplete) {
-            // Persist enrollment before issuing a session. The security boundary is
-            // separate from the legacy welcome flag and survives provider disablement.
-            await deps.configPort.updateConfig((config) => {
-              config.system.audioserver.setupComplete = true;
-              config.system.audioserver.oidcEnrollmentComplete = true;
-            });
-          }
+          // Persist enrollment before every successful session issuance. The repository
+          // can retain an in-memory mutation after a failed storage write, so inspecting
+          // the flags alone is not evidence that the durable boundary was committed.
+          // Repeating the idempotent write also makes a later login recover safely.
+          await deps.configPort.updateConfig((config) => {
+            config.system.audioserver.setupComplete = true;
+            config.system.audioserver.oidcEnrollmentComplete = true;
+          });
           // Rotate the preceding session. OIDC sessions are short-lived and memory-only.
           deps.sessionStore.clearFromRequest(req);
           const session = deps.sessionStore.create(identity.username, {

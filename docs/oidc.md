@@ -82,8 +82,9 @@ Do not disable TLS certificate validation.
 - Invalid configuration fails closed. An identity-provider outage does not
   grant access. Keep a pre-existing, strong local administrator account as
   a break-glass option where operationally required.
-- Successful OIDC sign-in persists an enrollment flag independently of the
-  welcome screen. Disabling OIDC after enrollment does not reopen the admin API
+- Successful OIDC sign-in confirms a durable enrollment write before issuing
+  each application session, independently of the welcome screen. A failed write
+  refuses sign-in and is retried on a later authorization attempt. Disabling OIDC after enrollment does not reopen the admin API
   or anonymous local-administrator creation. Create and verify a local admin
   account before disabling the provider; otherwise the server remains locked
   until OIDC is restored or the operator performs an authorized offline recovery.
