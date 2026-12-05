@@ -1,3 +1,6 @@
+/**
+ * @file Core regression suite registration and execution.
+ */
 import { zoneSessionKey } from '../src/ports/types/SessionKey';
 import 'tsconfig-paths/register';
 import './offlineLookups';
@@ -287,6 +290,9 @@ import './loxonePlayerCfg.test';
 import './bluosOwnStreamState.test';
 import './adminZoneStates.test';
 import './adminInfo.test';
+import './oidc.test';
+import './oidcProtocol.test';
+import './oidcSession.test';
 import './bundleCompat.test';
 import './updateCheck.test';
 import './coverArtTuneIn.test';

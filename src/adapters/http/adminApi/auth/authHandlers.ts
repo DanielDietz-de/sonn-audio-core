@@ -1,4 +1,11 @@
+/**
+ * @file Administration authentication routes.
+ * Preserves legacy local and Loxone sign-in and delegates OIDC to the dedicated protocol adapter.
+ * Anonymous first-run setup is disabled when OIDC is configured.
+ */
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isOidcEnabled, readOidcSettings } from '@/config/oidc';
+import { buildOidcRoutes } from '@/adapters/http/adminApi/auth/oidcHandlers';
 import type { ComponentLogger } from '@/shared/logging/logger';
 import type { ConfigPort } from '@/ports/ConfigPort';
 import type { Route } from '@/adapters/http/adminApi/routeTypes';
@@ -8,7 +15,7 @@ import {
   readMiniserverBaseUrlFromConfig,
 } from '@/adapters/http/adminApi/auth/miniserverAuthClient';
 import { MiniserverAuthError } from '@/adapters/http/adminApi/auth/types';
-import { hasAdminUser, rememberLoxoneUser, saveUser, verifyUser } from '@/application/auth/localUsers';
+import { hasAdminUser, hasCompletedOidcEnrollment, rememberLoxoneUser, saveUser, verifyUser } from '@/application/auth/localUsers';
 
 /** Same constraint the users API applies — the name travels in URLs/Subsonic queries. */
 const USERNAME_PATTERN = /^[A-Za-z0-9._-]{1,64}$/;
@@ -23,8 +30,11 @@ export type AuthHandlerDeps = {
   sendJson: (res: ServerResponse, status: number, payload: unknown) => void;
 };
 
+/** Register existing local/Loxone authentication plus opt-in native OIDC routes. */
 export function buildAuthRoutes(deps: AuthHandlerDeps): Route[] {
+  const oidc = readOidcSettings();
   return [
+    ...(oidc ? buildOidcRoutes(deps, oidc) : []),
     {
       method: 'POST',
       pattern: /^\/auth\/setup$/,
@@ -52,12 +62,16 @@ export function buildAuthRoutes(deps: AuthHandlerDeps): Route[] {
 // (see isPublicAdminApiRoute) but self-guarding — it refuses once an admin exists,
 // so it can only ever bootstrap the very first account. Logs the new admin straight
 // in so the welcome screen lands in the shell without a separate login round-trip.
+/** Bootstrap the first local administrator only when no configured OIDC provider owns setup. */
 async function handleAuthSetup(
   req: IncomingMessage,
   res: ServerResponse,
   deps: AuthHandlerDeps,
 ): Promise<void> {
-  if (hasAdminUser(deps.configPort)) {
+  // OIDC owns initial authentication. Once enrolled, the durable gate remains
+  // closed even if the provider is disabled; local recovery requires an existing
+  // admin or an explicit offline operator action, never an anonymous setup call.
+  if (isOidcEnabled() || hasCompletedOidcEnrollment(deps.configPort) || hasAdminUser(deps.configPort)) {
     deps.sendJson(res, 409, { error: 'already-set-up' });
     return;
   }
@@ -81,7 +95,7 @@ async function handleAuthSetup(
   });
 
   const session = deps.sessionStore.create(username);
-  res.setHeader('Set-Cookie', deps.sessionStore.buildCookie(req, session));
+  res.setHeader('Set-Cookie', deps.sessionStore.buildLocalLoginCookies(req, session));
   deps.sendJson(res, 200, {
     ok: true,
     username,
@@ -93,6 +107,7 @@ async function handleAuthSetup(
   });
 }
 
+/** Authenticate an existing local or Loxone administrator and issue a legacy session. */
 async function handleAuthLogin(
   req: IncomingMessage,
   res: ServerResponse,
@@ -122,7 +137,7 @@ async function handleAuthLogin(
       return;
     }
     const session = deps.sessionStore.create(username);
-    res.setHeader('Set-Cookie', deps.sessionStore.buildCookie(req, session));
+    res.setHeader('Set-Cookie', deps.sessionStore.buildLocalLoginCookies(req, session));
     deps.sendJson(res, 200, {
       ok: true,
       username,
@@ -172,7 +187,7 @@ async function handleAuthLogin(
     }
 
     const session = deps.sessionStore.create(username);
-    res.setHeader('Set-Cookie', deps.sessionStore.buildCookie(req, session));
+    res.setHeader('Set-Cookie', deps.sessionStore.buildLocalLoginCookies(req, session));
     deps.sendJson(res, 200, {
       ok: true,
       username,
@@ -207,6 +222,7 @@ async function handleAuthLogin(
   }
 }
 
+/** Return the current authenticated administrator's identity and session lifetime. */
 async function handleAuthMe(
   req: IncomingMessage,
   res: ServerResponse,
@@ -220,12 +236,13 @@ async function handleAuthMe(
   deps.sendJson(res, 200, { ok: true, username: session.username, loginAt: session.createdAt, expiresAt: session.expiresAt });
 }
 
+/** Revoke application sessions and clear their browser cookies. */
 async function handleAuthLogout(
   req: IncomingMessage,
   res: ServerResponse,
   deps: AuthHandlerDeps,
 ): Promise<void> {
   deps.sessionStore.clearFromRequest(req);
-  res.setHeader('Set-Cookie', deps.sessionStore.buildExpiredCookie(req));
+  res.setHeader('Set-Cookie', deps.sessionStore.buildExpiredCookies(req));
   deps.sendJson(res, 204, {});
 }

@@ -1,8 +1,12 @@
+/**
+ * @file Administration capability disclosure and public-route regression tests.
+ */
 import assert from 'node:assert/strict';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { test } from './testHarness';
 import { buildMiscRoutes } from '../src/adapters/http/adminApi/misc/miscHandlers';
 import { isPublicAdminApiRoute } from '../src/adapters/http/adminApi/auth/adminSessionStore';
+import { areSoftwareUpdatesManaged } from '../src/config/managedUpdates';
 
 // /info answers without a session because the Admin UI has to know whether to show a
 // login form or a create-admin welcome before it can authenticate. That bootstrap needs
@@ -142,6 +146,8 @@ test('only the routes that must answer before login are exempt from auth', () =>
     ['/auth/login', 'POST'],
     ['/auth/logout', 'POST'],
     ['/auth/me', 'GET'],
+    ['/auth/oidc/login', 'GET'],
+    ['/auth/oidc/callback', 'GET'],
     // Spotify redirects the browser here.
     ['/spotify/auth/callback', 'GET'],
     // The admin UI's server switcher reads this from the origin server, so it keeps a
@@ -166,11 +172,7 @@ test('nothing that reads config or secrets is reachable without a session', () =
     ['/spotify/librespot/credentials', 'GET'],
     ['/spotify/librespot/status', 'GET'],
   ] as Array<[string, string]>) {
-    assert.equal(
-      isPublicAdminApiRoute(pathname, method),
-      false,
-      `${method} ${pathname} requires a session`,
-    );
+    assert.equal(isPublicAdminApiRoute(pathname, method), false, `${method} ${pathname} requires a session`);
   }
 });
 
@@ -178,14 +180,51 @@ test('no exemption may mutate state', () => {
   // A write reachable without a session is a different class of hole than a read.
   for (const pathname of ['/config', '/config/clear', '/zones/1/equalizer', '/server/update', '/users']) {
     for (const method of ['PUT', 'DELETE', 'PATCH']) {
-      assert.equal(
-        isPublicAdminApiRoute(pathname, method),
-        false,
-        `${method} ${pathname} must not be exempt`,
-      );
+      assert.equal(isPublicAdminApiRoute(pathname, method), false, `${method} ${pathname} must not be exempt`);
     }
   }
   // The only exempt POSTs are the auth bootstrap.
   assert.equal(isPublicAdminApiRoute('/config/clear', 'POST'), false);
   assert.equal(isPublicAdminApiRoute('/server/update', 'POST'), false);
+});
+
+test('managed software updates are opt-in and invalid settings fail closed', () => {
+  assert.equal(areSoftwareUpdatesManaged({}), false);
+  assert.equal(areSoftwareUpdatesManaged({ SONN_MANAGED_UPDATES: 'false' }), false);
+  assert.equal(areSoftwareUpdatesManaged({ SONN_MANAGED_UPDATES: 'true' }), true);
+  assert.equal(areSoftwareUpdatesManaged({ SONN_MANAGED_UPDATES: 'unexpected' }), true);
+});
+
+test('externally managed deployment refuses all in-place software updates before reading a body', async () => {
+  const saved = process.env.SONN_MANAGED_UPDATES;
+  try {
+    process.env.SONN_MANAGED_UPDATES = 'true';
+    let status = 0;
+    let payload: unknown;
+    const routes = buildMiscRoutes({
+      readJsonBody: async () => {
+        throw new Error('managed update must not read the body');
+      },
+      sendJson: (_res: ServerResponse, code: number, body: unknown) => {
+        status = code;
+        payload = body;
+      },
+    } as unknown as Parameters<typeof buildMiscRoutes>[0]);
+    for (const pathname of ['/adminui/update', '/player/update', '/server/update', '/components/update']) {
+      status = 0;
+      const route = routes.find((candidate) => candidate.method === 'POST' && candidate.pattern.test(pathname));
+      assert.ok(route, pathname);
+      await route.handler({} as IncomingMessage, {} as ServerResponse, [] as unknown as RegExpMatchArray, pathname);
+      assert.equal(status, 409, pathname);
+      assert.equal((payload as { error?: string }).error, 'managed-updates');
+      assert.equal(isPublicAdminApiRoute(pathname, 'POST'), false);
+    }
+    assert.equal(fetchInfo(true).body.managedUpdates, true);
+    assert.ok(!('managedUpdates' in fetchInfo(false).body));
+    process.env.SONN_MANAGED_UPDATES = 'false';
+    assert.equal(fetchInfo(true).body.managedUpdates, false);
+  } finally {
+    if (saved === undefined) delete process.env.SONN_MANAGED_UPDATES;
+    else process.env.SONN_MANAGED_UPDATES = saved;
+  }
 });
