@@ -1,0 +1,57 @@
+name: OIDC qualification
+on:
+  push:
+    branches: [ci/native-oidc-validation]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout exact core candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 3bd45d9c10f7c27566bbb7bf505f8448b2fd1226
+          path: core
+          persist-credentials: false
+      - name: Checkout exact admin UI candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: DanielDietz-de/sonn-audio-adminui
+          ref: 1cf4dfd2928445e616852dfe27e4e0999a124f3d
+          path: core/data/module_code/adminui
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Pin npm
+        run: npm install -g npm@11.8.0
+      - name: Verify source revisions
+        run: |
+          test "$(git -C core rev-parse HEAD)" = 3bd45d9c10f7c27566bbb7bf505f8448b2fd1226
+          test "$(git -C core/data/module_code/adminui rev-parse HEAD)" = 1cf4dfd2928445e616852dfe27e4e0999a124f3d
+      - name: Install core dependencies
+        working-directory: core
+        run: npm ci
+      - name: Core lint and regression tests
+        working-directory: core
+        run: |
+          npm run lint
+          npm test
+      - name: Admin UI dependencies and qualification
+        working-directory: core/data/module_code/adminui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run audit:ui:strict
+          npm run build
+      - name: Integrated build
+        working-directory: core
+        env:
+          BUILD_CHANNEL: dev
+          ADMINUI_SOURCE: local
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npm run build
